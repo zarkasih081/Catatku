@@ -1123,6 +1123,8 @@ export default function App() {
                       showToast('Jadwal olahraga berikutnya ditambahkan ke tab Jadwal.');
                     }}
                     onSaveWorkoutToNote={handleSaveWorkoutToNote}
+                    onNavigateHome={() => setActiveTab('beranda')}
+                    onOpenSettings={() => setSettingsOpen(true)}
                     onToast={showToast}
                   />
                 )}

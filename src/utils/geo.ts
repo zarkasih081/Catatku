@@ -17,11 +17,41 @@ export const MAX_ACTIVITY_SPEED_KMH: Record<WorkoutType, number> = {
   latihan: 25,
 };
 
+export type GpsSignalQuality = 'idle' | 'searching' | 'strong' | 'fair' | 'weak' | 'lost' | 'denied';
+
 export interface GpsSegmentEvaluation {
   accepted: boolean;
   distanceKm: number;
   speedKmh: number;
   reason?: 'jitter' | 'jump' | 'speed_spike' | 'invalid_time';
+}
+
+export function classifyGpsAccuracy(
+  accuracyMeters: number | null | undefined
+): 'strong' | 'fair' | 'weak' {
+  if (typeof accuracyMeters !== 'number' || !Number.isFinite(accuracyMeters) || accuracyMeters <= 0) {
+    return 'weak';
+  }
+  if (accuracyMeters <= 15) return 'strong';
+  if (accuracyMeters <= 40) return 'fair';
+  return 'weak';
+}
+
+/**
+ * Prevents duplicate GPS route samples from rapid or replayed geolocation callbacks.
+ */
+export function isDuplicateGpsSample(
+  prev: RoutePoint | null | undefined,
+  next: RoutePoint,
+  minIntervalMs = 400
+): boolean {
+  if (!prev) return false;
+  if (next.timestamp <= prev.timestamp) return true;
+  const sameCoords =
+    Math.abs(prev.lat - next.lat) < 1e-7 && Math.abs(prev.lng - next.lng) < 1e-7;
+  if (sameCoords) return true;
+  if (next.timestamp - prev.timestamp < minIntervalMs) return true;
+  return false;
 }
 
 export function haversineDistanceKm(

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
@@ -7,16 +7,10 @@ import {
   FileText,
   Flame,
   Footprints,
-  Gauge,
   Map as MapIcon,
   MapPin,
-  Pause,
-  Play,
   Plus,
-  RotateCcw,
-  Square,
   Target,
-  Timer,
   Trash2,
   Trophy,
 } from 'lucide-react';
@@ -34,6 +28,8 @@ import { useModalKey } from '../hooks/useModalKey';
 import { RunningMap } from './RunningMap';
 import { ConfirmDialog } from './ConfirmDialog';
 import { WorkoutSaveModal } from './WorkoutSaveModal';
+import { GpsStatusHeader, WorkoutTelemetryPanel } from './WorkoutTelemetryPanel';
+import { MapStatsPanel } from './maps/MapStatsPanel';
 
 interface SportsViewProps {
   workouts: WorkoutSession[];
@@ -47,6 +43,8 @@ interface SportsViewProps {
   onDeleteWorkout: (id: string) => void;
   onScheduleWorkout: (event: ScheduleEvent) => void;
   onSaveWorkoutToNote: (workout: WorkoutSession) => void;
+  onNavigateHome?: () => void;
+  onOpenSettings?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -92,9 +90,29 @@ export function SportsView({
   onDeleteWorkout,
   onScheduleWorkout,
   onSaveWorkoutToNote,
+  onNavigateHome,
+  onOpenSettings,
   onToast,
 }: SportsViewProps) {
   const mapStageRef = useRef<HTMLDivElement | null>(null);
+  const onNavigateHomeRef = useRef(onNavigateHome);
+  const onOpenSettingsRef = useRef(onOpenSettings);
+
+  useEffect(() => {
+    onNavigateHomeRef.current = onNavigateHome;
+  }, [onNavigateHome]);
+
+  useEffect(() => {
+    onOpenSettingsRef.current = onOpenSettings;
+  }, [onOpenSettings]);
+
+  const stableNavigateHome = useCallback(() => {
+    onNavigateHomeRef.current?.();
+  }, []);
+
+  const stableOpenSettings = useCallback(() => {
+    onOpenSettingsRef.current?.();
+  }, []);
 
   const {
     selectedType,
@@ -108,11 +126,18 @@ export function SportsView({
     resetIndoorSets,
     routePoints,
     currentPosition,
+    currentHeading,
     currentStreet,
     sessionStreets,
     gpsStatus,
+    gpsAccuracyMeters,
+    gpsSignal,
     locatingGps,
   } = tracker;
+
+  const handleExitHistoryView = useCallback(() => {
+    setViewingWorkoutId(null);
+  }, []);
 
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [pendingDeleteWorkout, setPendingDeleteWorkout] = useState<WorkoutSession | null>(null);
@@ -333,342 +358,199 @@ export function SportsView({
 
   return (
     <div className="max-w-6xl mx-auto space-y-6 pb-24 lg:pb-10">
-      {/* Header + Activity Mode Selector */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl sm:text-[28px] font-bold font-display tracking-tight text-[#232824] dark:text-[#ECEFE9]">
-            Olahraga &amp; Peta Aktivitas
-          </h1>
-          <p className="text-sm text-[#666E67] dark:text-[#99A39B] mt-0.5">
-            Pelacakan rute langsung dengan peta interaktif, jarak, pace, dan kalori.
-          </p>
+      {/* Activity Type Selector + Quick Actions Row */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+          {WORKOUT_TYPES.map((item) => {
+            const Icon = item.icon;
+            const active = selectedType === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={isTracking}
+                onClick={() => {
+                  setSelectedType(item.id);
+                  if (item.id !== 'latihan') setShowMapForIndoor(false);
+                }}
+                className={`min-h-[42px] px-4 rounded-2xl text-xs sm:text-sm font-medium inline-flex items-center gap-2 shrink-0 whitespace-nowrap transition-all cursor-pointer disabled:opacity-60 ${
+                  active
+                    ? 'bg-[#344B40] text-white shadow-xs'
+                    : 'bg-white dark:bg-[#1C231F] border border-[#344B40]/10 dark:border-white/10 text-[#464F49] dark:text-[#C5CFC8] hover:bg-[#F7F8F5] dark:hover:bg-[#232D28]'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </div>
 
-        <button
-          type="button"
-          onClick={handleOpenManualEntry}
-          disabled={isTracking}
-          className="min-h-[44px] px-4 rounded-2xl bg-[#F1EDE4] dark:bg-[#232B27] border border-[#2A261F]/8 dark:border-white/8 text-[#232824] dark:text-[#ECEFE9] text-xs sm:text-sm font-medium hover:bg-[#E7E1D4] dark:hover:bg-[#2C3631] disabled:opacity-50 inline-flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
-        >
-          <Plus className="w-4 h-4 text-[#356857] dark:text-[#88CBB1]" />
-          <span>Catat Manual</span>
-        </button>
-      </div>
-
-      {/* Activity Type Selector Row */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-        {WORKOUT_TYPES.map((item) => {
-          const Icon = item.icon;
-          const active = selectedType === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              disabled={isTracking}
-              onClick={() => {
-                setSelectedType(item.id);
-                if (item.id !== 'latihan') setShowMapForIndoor(false);
-              }}
-              className={`min-h-[44px] px-4 rounded-2xl text-xs sm:text-sm font-medium inline-flex items-center gap-2 shrink-0 whitespace-nowrap transition-all cursor-pointer disabled:opacity-60 ${
-                active
-                  ? 'bg-[#356857] text-white shadow-xs'
-                  : 'bg-white dark:bg-[#1E2421] border border-[#2A261F]/8 dark:border-white/8 text-[#464F49] dark:text-[#C5CFC8] hover:bg-[#F1EDE4] dark:hover:bg-[#252D28]'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* HERO MAP / INDOOR LIVE TRACKER STAGE */}
-      <section
-        ref={mapStageRef}
-        className="rounded-3xl bg-white dark:bg-[#1E2421] border border-[#2A261F]/8 dark:border-white/8 shadow-[0_2px_10px_rgba(35,40,36,0.04)] p-3 sm:p-4 space-y-3.5"
-      >
-        {/* Clean Card Header Strip (keeps mobile map overlays uncluttered) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                isTracking
-                  ? isPaused
-                    ? 'bg-[#B98541]'
-                    : 'bg-[#356857] dark:bg-[#5ED0A8]'
-                  : 'bg-[#A6AEA7] dark:bg-[#58655D]'
-              }`}
-            />
-            <span className="text-xs font-medium text-[#464F49] dark:text-[#C5CFC8] truncate">
-              {isTracking
-                ? isPaused
-                  ? `Aktivitas ${getWorkoutLabel(selectedType)} dijeda`
-                  : `Merekam ${getWorkoutLabel(selectedType)} · tetap aktif walau pindah tab`
-                : gpsStatus}
-            </span>
-          </div>
-
+        <div className="flex items-center gap-2">
           {selectedType === 'latihan' && !viewingWorkout && (
             <button
               type="button"
               onClick={() => setShowMapForIndoor((v) => !v)}
-              className="min-h-[34px] px-3 rounded-xl bg-[#F1EDE4] dark:bg-[#252D28] text-xs font-medium text-[#356857] dark:text-[#88CBB1] inline-flex items-center gap-1.5 hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0"
+              className="min-h-[42px] px-3.5 rounded-2xl bg-[#F7F8F5] dark:bg-[#232D28] border border-[#344B40]/10 dark:border-white/10 text-xs font-medium text-[#344B40] dark:text-[#A4D8C1] inline-flex items-center gap-1.5 hover:bg-[#ECEFE9] dark:hover:bg-[#2B3731] cursor-pointer whitespace-nowrap transition-colors"
             >
               <MapIcon className="w-3.5 h-3.5" />
               <span>{showMapForIndoor ? 'Tampilan Indoor' : 'Tampilkan Peta'}</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={handleOpenManualEntry}
+            disabled={isTracking}
+            className="min-h-[42px] px-4 rounded-2xl bg-white dark:bg-[#1C231F] border border-[#344B40]/10 dark:border-white/10 text-[#344B40] dark:text-[#ECEFE9] text-xs sm:text-sm font-medium hover:bg-[#F7F8F5] dark:hover:bg-[#232D28] disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Plus className="w-4 h-4 text-[#648675] dark:text-[#7EC8A9]" />
+            <span>Catat Manual</span>
+          </button>
         </div>
+      </div>
 
-        {/* Stage Body: Serene Indoor Trainer OR Interactive Google Map */}
+      {/* HERO HYBRID MAP / INDOOR LIVE TRACKER STAGE */}
+      <section ref={mapStageRef} className="space-y-3">
         {isIndoorStage ? (
-          <div className="rounded-3xl bg-[#F6F3EC] dark:bg-[#161B18] border border-[#2A261F]/8 dark:border-white/8 p-6 sm:p-8 flex flex-col items-center text-center gap-5">
-            <div className="w-14 h-14 rounded-2xl bg-[#DFECE6] dark:bg-[#1E3E33] text-[#356857] dark:text-[#88CBB1] flex items-center justify-center">
-              <Dumbbell className="w-7 h-7" />
-            </div>
-            <div>
-              <p className="text-xs font-semibold text-[#356857] dark:text-[#88CBB1]">
-                Mode Latihan Dalam Ruangan (Non-GPS)
-              </p>
-              <p className="mt-2 font-mono text-5xl sm:text-6xl font-bold tabular-nums tracking-tight text-[#232824] dark:text-[#ECEFE9]">
-                {formatDurationClock(elapsedSeconds)}
-              </p>
-              <p className="mt-1.5 text-xs text-[#666E67] dark:text-[#99A39B]">
-                Estimasi {liveCalories} kkal · Fokus pada teknik, repetisi, dan waktu istirahat antar set.
-              </p>
-            </div>
+          <div className="rounded-3xl bg-white dark:bg-[#1C231F] border border-[#344B40]/10 dark:border-white/10 shadow-[0_2px_12px_rgba(24,31,28,0.04)] p-4 sm:p-5 space-y-4">
+            <GpsStatusHeader
+              selectedType={selectedType}
+              workoutLabel={getWorkoutLabel(selectedType)}
+              usesGps={false}
+              isTracking={isTracking}
+              isPaused={isPaused}
+              isViewingHistory={false}
+              gpsStatus={gpsStatus}
+              gpsAccuracyMeters={gpsAccuracyMeters}
+              gpsSignal={gpsSignal}
+              showMapForIndoor={showMapForIndoor}
+              onToggleMapForIndoor={() => setShowMapForIndoor((v) => !v)}
+            />
 
-            {/* Interactive Set Counter */}
-            <div className="flex flex-wrap items-center justify-center gap-2.5">
-              <div className="min-h-[44px] px-4 rounded-2xl bg-white dark:bg-[#1E2421] border border-[#2A261F]/8 dark:border-white/8 inline-flex items-center gap-2 text-sm">
-                <span className="text-[#666E67] dark:text-[#99A39B] text-xs font-medium">Set selesai</span>
-                <span className="font-mono font-bold tabular-nums text-[#232824] dark:text-[#ECEFE9] text-base">
-                  {indoorSets}
-                </span>
+            <div className="rounded-3xl bg-[#F7F8F5] dark:bg-[#161C19] border border-[#344B40]/8 dark:border-white/8 p-6 sm:p-8 flex flex-col items-center text-center gap-5">
+              <div className="w-14 h-14 rounded-2xl bg-[#E3EDE7] dark:bg-[#1F352B] text-[#344B40] dark:text-[#8EC9B0] flex items-center justify-center">
+                <Dumbbell className="w-7 h-7" />
               </div>
-              <button
-                type="button"
-                onClick={incrementIndoorSets}
-                className="min-h-[44px] px-4 rounded-2xl bg-[#356857] hover:bg-[#295345] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Tambah 1 Set</span>
-              </button>
-              {indoorSets > 0 && (
+              <div>
+                <p className="text-xs font-semibold text-[#648675] dark:text-[#8EC9B0]">
+                  Mode Latihan Dalam Ruangan (Non-GPS)
+                </p>
+                <p className="mt-2 font-mono text-5xl sm:text-6xl font-bold tabular-nums tracking-tight text-[#344B40] dark:text-[#ECEFE9]">
+                  {formatDurationClock(elapsedSeconds)}
+                </p>
+                <p className="mt-1.5 text-xs text-[#6B7069] dark:text-[#9AA49D]">
+                  Estimasi {liveCalories} kkal · Fokus pada teknik, repetisi, dan waktu istirahat antar set.
+                </p>
+              </div>
+
+              {/* Interactive Set Counter */}
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <div className="min-h-[44px] px-4 rounded-2xl bg-white dark:bg-[#1C231F] border border-[#344B40]/10 dark:border-white/10 inline-flex items-center gap-2 text-sm">
+                  <span className="text-[#6B7069] dark:text-[#9AA49D] text-xs font-medium">Set selesai</span>
+                  <span className="font-mono font-bold tabular-nums text-[#344B40] dark:text-[#ECEFE9] text-base">
+                    {indoorSets}
+                  </span>
+                </div>
                 <button
                   type="button"
-                  onClick={resetIndoorSets}
-                  className="min-h-[44px] px-3.5 rounded-2xl bg-white dark:bg-[#1E2421] border border-[#2A261F]/8 dark:border-white/8 text-xs font-medium text-[#666E67] dark:text-[#99A39B] hover:text-[#232824] dark:hover:text-white cursor-pointer"
+                  onClick={incrementIndoorSets}
+                  className="min-h-[44px] px-4 rounded-2xl bg-[#344B40] hover:bg-[#293C33] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
                 >
-                  Reset Set
+                  <Plus className="w-4 h-4" />
+                  <span>Tambah 1 Set</span>
                 </button>
-              )}
+                {indoorSets > 0 && (
+                  <button
+                    type="button"
+                    onClick={resetIndoorSets}
+                    className="min-h-[44px] px-3.5 rounded-2xl bg-white dark:bg-[#1C231F] border border-[#344B40]/10 dark:border-white/10 text-xs font-medium text-[#6B7069] dark:text-[#9AA49D] hover:text-[#344B40] dark:hover:text-white cursor-pointer"
+                  >
+                    Reset Set
+                  </button>
+                )}
+              </div>
             </div>
+
+            <WorkoutTelemetryPanel
+              displayType={displayType}
+              displayDistanceKm={displayDistanceKm}
+              displayDurationSec={displayDurationSec}
+              displayPace={displayPace}
+              displaySpeedKmh={displaySpeedKmh}
+              displayCalories={displayCalories}
+              selectedWorkoutLabel={getWorkoutLabel(selectedType)}
+              usesGps={false}
+              isTracking={isTracking}
+              isPaused={isPaused}
+              sessionStreets={sessionStreets}
+              onStartTracking={handleStartTracking}
+              onTogglePause={tracker.togglePause}
+              onStopAndSave={handleStopAndPrepareSave}
+              onRequestDiscard={() => setConfirmDiscardOpen(true)}
+            />
           </div>
         ) : (
-          <RunningMap
-            routePoints={displayedRoutePoints}
-            currentPosition={currentPosition}
-            currentStreet={currentStreet}
-            isTracking={isTracking}
-            isPaused={isPaused}
-            isViewingHistory={Boolean(viewingWorkout)}
-            viewingTitle={viewingWorkout?.title}
-            onRequestLocation={tracker.requestSingleLocation}
-            onExitHistoryView={() => setViewingWorkoutId(null)}
-            locatingGps={locatingGps}
-            darkMode={darkMode}
-            heightClassName={
-              isTracking
-                ? 'h-[380px] sm:h-[470px] lg:h-[530px]'
-                : 'h-[330px] sm:h-[420px] lg:h-[460px]'
-            }
-            topRightOverlay={
-              isTracking ? (
-                <motion.div
-                  layout
-                  className={`rounded-2xl px-3.5 py-2 backdrop-blur-md border shadow-sm text-xs font-semibold flex items-center gap-2 ${
-                    isPaused
-                      ? 'bg-[#F6EFE2]/95 dark:bg-[#2F271B]/95 border-[#9E733B]/25 text-[#735124] dark:text-[#E8CB9E]'
-                      : 'bg-[#356857]/95 border-[#356857] text-white'
-                  }`}
-                >
-                  {!isPaused && <span className="h-2 w-2 rounded-full bg-[#B4F0D7] shrink-0" />}
-                  <span>{isPaused ? 'Dijeda' : 'Merekam Rute'}</span>
-                </motion.div>
-              ) : undefined
-            }
-          />
+          <div className="relative">
+            {/* Memoized Full-Focus Map Canvas (never re-renders on 500ms timer ticks) */}
+            <RunningMap
+              activityLabel={getWorkoutLabel(displayType)}
+              routePoints={displayedRoutePoints}
+              currentPosition={currentPosition}
+              currentHeading={currentHeading}
+              gpsAccuracyMeters={gpsAccuracyMeters}
+              gpsSignal={gpsSignal}
+              gpsStatus={gpsStatus}
+              currentStreet={currentStreet}
+              isTracking={isTracking}
+              isPaused={isPaused}
+              isViewingHistory={Boolean(viewingWorkout)}
+              viewingTitle={viewingWorkout?.title}
+              viewingLocationLabel={viewingWorkout?.locationLabel}
+              onRequestLocation={tracker.requestSingleLocation}
+              onExitHistoryView={handleExitHistoryView}
+              onNavigateHome={onNavigateHome ? stableNavigateHome : undefined}
+              onOpenSettings={onOpenSettings ? stableOpenSettings : undefined}
+              locatingGps={locatingGps}
+              darkMode={darkMode}
+              heightClassName={
+                isTracking
+                  ? 'h-[58svh] min-h-[400px] max-h-[540px] lg:h-[620px] xl:h-[660px]'
+                  : 'h-[52svh] min-h-[370px] max-h-[500px] lg:h-[580px] xl:h-[620px]'
+              }
+            />
+
+            {/* Hybrid Floating Statistics Panel: bottom sheet dock on mobile, bottom-left overlay on desktop */}
+            <MapStatsPanel
+              distanceKm={displayDistanceKm}
+              durationSec={displayDurationSec}
+              speedKmh={displaySpeedKmh}
+              paceMinPerKm={displayPace}
+              calories={displayCalories}
+              selectedWorkoutLabel={getWorkoutLabel(selectedType)}
+              usesGps={Boolean(activeTypeMeta?.usesGps)}
+              isTracking={isTracking}
+              isPaused={isPaused}
+              isViewingHistory={Boolean(viewingWorkout)}
+              viewingDateLabel={viewingWorkout ? formatDateID(viewingWorkout.date) : undefined}
+              onStartTracking={handleStartTracking}
+              onTogglePause={tracker.togglePause}
+              onStopAndSave={handleStopAndPrepareSave}
+              onRequestDiscard={() => setConfirmDiscardOpen(true)}
+              onExitHistoryView={handleExitHistoryView}
+            />
+          </div>
         )}
 
-        {/* Saved Route Sync Banner (clarifies that telemetry below reflects saved workout) */}
+        {/* Live streets passed during active outdoor session */}
         <AnimatePresence>
-          {viewingWorkout && (
-            <motion.div
-              initial={{ opacity: 0, y: -4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              className="rounded-2xl bg-[#E9F0EC] dark:bg-[#192A23] border border-[#356857]/20 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-            >
-              <div className="flex items-center gap-2 min-w-0 text-[#1F4A3B] dark:text-[#B9E2D1]">
-                <MapIcon className="w-4 h-4 shrink-0" />
-                <span className="truncate">
-                  Statistik rute tersimpan: <strong>{viewingWorkout.title}</strong> ({formatDateID(viewingWorkout.date)})
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setViewingWorkoutId(null)}
-                className="min-h-[32px] px-3 rounded-xl bg-white/80 dark:bg-[#141816]/70 text-[#1F4A3B] dark:text-[#B9E2D1] font-semibold hover:bg-white dark:hover:bg-[#141816] cursor-pointer whitespace-nowrap shrink-0"
-              >
-                Kembali ke Mode Langsung
-              </button>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {/* Compact Live / Saved Telemetry Strip + Ergonomic Thumb Controls */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
-          {/* 4 Compact Readability-First Telemetry Cards */}
-          <div className="lg:col-span-8 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="rounded-2xl bg-[#FAF8F4] dark:bg-[#161B18] border border-[#2A261F]/6 dark:border-white/6 px-3.5 py-3">
-              <p className="text-[11px] font-medium text-[#666E67] dark:text-[#99A39B] inline-flex items-center gap-1">
-                <Footprints className="w-3.5 h-3.5 text-[#356857] dark:text-[#88CBB1]" />
-                <span>Jarak</span>
-              </p>
-              <p className="mt-1 font-mono text-xl sm:text-2xl font-bold tabular-nums text-[#232824] dark:text-[#ECEFE9]">
-                {displayDistanceKm.toFixed(2)}
-                <span className="text-[11px] font-sans font-medium text-[#666E67] dark:text-[#99A39B] ml-1">
-                  km
-                </span>
-              </p>
-            </div>
-
-            <div className="rounded-2xl bg-[#FAF8F4] dark:bg-[#161B18] border border-[#2A261F]/6 dark:border-white/6 px-3.5 py-3">
-              <p className="text-[11px] font-medium text-[#666E67] dark:text-[#99A39B] inline-flex items-center gap-1">
-                <Timer className="w-3.5 h-3.5 text-[#356857] dark:text-[#88CBB1]" />
-                <span>Durasi</span>
-              </p>
-              <p className="mt-1 font-mono text-xl sm:text-2xl font-bold tabular-nums text-[#232824] dark:text-[#ECEFE9]">
-                {formatDurationClock(displayDurationSec)}
-              </p>
-            </div>
-
-            <div className="rounded-2xl bg-[#FAF8F4] dark:bg-[#161B18] border border-[#2A261F]/6 dark:border-white/6 px-3.5 py-3">
-              <p className="text-[11px] font-medium text-[#666E67] dark:text-[#99A39B] inline-flex items-center gap-1">
-                <Gauge className="w-3.5 h-3.5 text-[#6B785F] dark:text-[#A8B899]" />
-                <span>{displayType === 'sepeda' ? 'Kecepatan' : 'Pace'}</span>
-              </p>
-              <p className="mt-1 font-mono text-xl sm:text-2xl font-bold tabular-nums text-[#232824] dark:text-[#ECEFE9]">
-                {displayType === 'sepeda'
-                  ? displaySpeedKmh !== null
-                    ? displaySpeedKmh.toFixed(1)
-                    : '0.0'
-                  : formatPace(displayPace)}
-                <span className="text-[11px] font-sans font-medium text-[#666E67] dark:text-[#99A39B] ml-1">
-                  {displayType === 'sepeda' ? 'km/j' : '/km'}
-                </span>
-              </p>
-            </div>
-
-            <div className="rounded-2xl bg-[#FAF8F4] dark:bg-[#161B18] border border-[#2A261F]/6 dark:border-white/6 px-3.5 py-3">
-              <p className="text-[11px] font-medium text-[#666E67] dark:text-[#99A39B] inline-flex items-center gap-1">
-                <Flame className="w-3.5 h-3.5 text-[#B04437] dark:text-[#E89B7A]" />
-                <span>Kalori</span>
-              </p>
-              <p className="mt-1 font-mono text-xl sm:text-2xl font-bold tabular-nums text-[#232824] dark:text-[#ECEFE9]">
-                {displayCalories}
-                <span className="text-[11px] font-sans font-medium text-[#666E67] dark:text-[#99A39B] ml-1">
-                  kkal
-                </span>
-              </p>
-            </div>
-          </div>
-
-          {/* Smooth State-Transition Controls (Idle -> Recording -> Paused) */}
-          <div className="lg:col-span-4 flex flex-col justify-center">
-            <AnimatePresence mode="wait" initial={false}>
-              {!isTracking ? (
-                <motion.div
-                  key="controls-idle"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18 }}
-                  className="h-full flex flex-col justify-center gap-1.5"
-                >
-                  <button
-                    type="button"
-                    onClick={handleStartTracking}
-                    className="w-full min-h-[56px] rounded-2xl bg-[#356857] hover:bg-[#295345] active:scale-[0.985] text-white text-sm font-semibold inline-flex items-center justify-center gap-2.5 shadow-sm transition-all cursor-pointer"
-                  >
-                    <Play className="w-4 h-4 fill-current" />
-                    <span>
-                      {activeTypeMeta?.usesGps
-                        ? `Mulai ${getWorkoutLabel(selectedType)} (GPS)`
-                        : `Mulai ${getWorkoutLabel(selectedType)}`}
-                    </span>
-                  </button>
-                  <p className="text-[11px] text-center text-[#666E67] dark:text-[#99A39B] truncate px-1">
-                    {activeTypeMeta?.usesGps
-                      ? 'Pelacakan tetap berjalan meski Anda membuka tab lain'
-                      : 'Timer & penghitung set untuk latihan indoor'}
-                  </p>
-                </motion.div>
-              ) : (
-                <motion.div
-                  key="controls-active"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18 }}
-                  className="flex items-center gap-2 h-full"
-                >
-                  <button
-                    type="button"
-                    onClick={tracker.togglePause}
-                    className={`flex-1 min-h-[54px] rounded-2xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all active:scale-[0.98] cursor-pointer ${
-                      isPaused
-                        ? 'bg-[#356857] text-white hover:bg-[#295345]'
-                        : 'bg-[#DFECE6] dark:bg-[#1E3E33] text-[#163B2F] dark:text-[#DCEFE6] hover:opacity-90'
-                    }`}
-                  >
-                    {isPaused ? <Play className="w-4 h-4 fill-current" /> : <Pause className="w-4 h-4" />}
-                    <span>{isPaused ? 'Lanjut' : 'Jeda'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleStopAndPrepareSave}
-                    className="flex-1 min-h-[54px] rounded-2xl bg-[#B04437] hover:bg-[#95382D] active:scale-[0.98] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all cursor-pointer"
-                  >
-                    <Square className="w-3.5 h-3.5 fill-current" />
-                    <span>Selesai</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDiscardOpen(true)}
-                    className="min-h-[54px] min-w-[46px] rounded-2xl bg-[#F1EDE4] dark:bg-[#252D28] text-[#666E67] dark:text-[#99A39B] hover:text-[#B04437] dark:hover:text-[#F09E93] flex items-center justify-center transition-colors cursor-pointer"
-                    aria-label="Batalkan sesi olahraga"
-                    title="Batalkan sesi"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                  </button>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        </div>
-
-        {/* Live streets passed during active run */}
-        <AnimatePresence>
-          {sessionStreets.length > 0 && (
+          {!isIndoorStage && sessionStreets.length > 0 && (
             <motion.div
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: 'auto' }}
               exit={{ opacity: 0, height: 0 }}
-              className="rounded-2xl bg-[#E9F0EC] dark:bg-[#192A23] px-4 py-2.5 flex items-center gap-2 text-xs text-[#1F4A3B] dark:text-[#B9E2D1]"
+              className="rounded-2xl bg-[#EEF3F0] dark:bg-[#192822] border border-[#648675]/20 px-4 py-2.5 flex items-center gap-2 text-xs text-[#344B40] dark:text-[#B9E2D1]"
             >
-              <MapPin className="w-3.5 h-3.5 shrink-0" />
+              <MapPin className="w-3.5 h-3.5 shrink-0 text-[#648675] dark:text-[#7EC8A9]" />
               <span className="font-medium shrink-0">Jalur dilalui:</span>
               <span className="truncate">{sessionStreets.join(' → ')}</span>
             </motion.div>
@@ -676,13 +558,13 @@ export function SportsView({
         </AnimatePresence>
 
         {!isIndoorStage && (
-          <p className="text-[11px] text-[#666E67] dark:text-[#8E9890] px-1 leading-relaxed">
+          <p className="text-[11px] text-[#6B7069] dark:text-[#8E9890] px-1 leading-relaxed">
             Peta &amp; pembacaan nama jalan menggunakan Google Maps (tunduk pada{' '}
             <a
               href="https://maps.google.com/help/terms_maps/?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
               target="_blank"
               rel="noopener noreferrer"
-              className="underline hover:text-[#232824] dark:hover:text-[#ECEFE9]"
+              className="underline hover:text-[#344B40] dark:hover:text-[#ECEFE9]"
             >
               Ketentuan Tambahan Google Maps
             </a>{' '}
@@ -691,7 +573,7 @@ export function SportsView({
               href="https://policies.google.com/privacy?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
               target="_blank"
               rel="noopener noreferrer"
-              className="underline hover:text-[#232824] dark:hover:text-[#ECEFE9]"
+              className="underline hover:text-[#344B40] dark:hover:text-[#ECEFE9]"
             >
               Kebijakan Privasi Google
             </a>

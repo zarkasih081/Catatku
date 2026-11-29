@@ -1,157 +1,122 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   APIProvider,
   APILoadingStatus,
-  AdvancedMarker,
   Map as GoogleMap,
-  Pin,
   useApiLoadingStatus,
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
 import type { MapMouseEvent } from '@vis.gl/react-google-maps';
-import { Crosshair, Layers, Loader2, MapPin, Navigation, X } from 'lucide-react';
+import { Loader2, MapPin } from 'lucide-react';
 import type { RoutePoint } from '../types';
 import { reverseGeocodeStreet } from '../utils/geo';
-import type { ReverseGeocodeResult } from '../utils/geo';
+import type { GpsSignalQuality, ReverseGeocodeResult } from '../utils/geo';
+import {
+  CATATKU_DARK_MAP_STYLES,
+  CATATKU_LIGHT_MAP_STYLES,
+  DEFAULT_MAP_CENTER,
+  resolveProductionMapId,
+} from './maps/mapStyles';
+import { GpsAccuracyCircle, RoutePolyline } from './maps/RouteOverlay';
+import {
+  FinishRouteMarker,
+  InspectedRoadMarker,
+  StartRouteMarker,
+  UserPositionMarker,
+} from './maps/MapMarkers';
+import { MapHeader } from './maps/MapHeader';
+import { MapControls } from './maps/MapControls';
 
-interface RunningMapProps {
+export interface RunningMapProps {
+  activityLabel: string;
   routePoints: RoutePoint[];
   currentPosition: { lat: number; lng: number } | null;
+  currentHeading?: number | null;
+  gpsAccuracyMeters?: number | null;
+  gpsSignal?: GpsSignalQuality;
+  gpsStatus?: string;
   currentStreet: ReverseGeocodeResult | null;
   isTracking: boolean;
   isPaused?: boolean;
   isViewingHistory: boolean;
   viewingTitle?: string;
+  viewingLocationLabel?: string;
   onRequestLocation: () => void;
   onExitHistoryView?: () => void;
+  onNavigateHome?: () => void;
+  onOpenSettings?: () => void;
   locatingGps: boolean;
   darkMode?: boolean;
   heightClassName?: string;
-  topRightOverlay?: React.ReactNode;
 }
 
-const DEFAULT_CENTER = { lat: -6.2088, lng: 106.8456 };
-
-function RoutePolyline({
-  points,
-  highContrast,
-}: {
-  points: RoutePoint[];
-  highContrast: boolean;
-}) {
-  const map = useMap();
-  const mapsLib = useMapsLibrary('maps');
-  const haloRef = useRef<google.maps.Polyline | null>(null);
-  const coreRef = useRef<google.maps.Polyline | null>(null);
-
-  useEffect(() => {
-    if (!map || !mapsLib) return;
-
-    const haloColor = highContrast ? '#141816' : '#FAF8F4';
-    const haloOpacity = highContrast ? 0.88 : 0.84;
-    const coreColor = highContrast ? '#5ED0A8' : '#356857';
-
-    if (!haloRef.current) {
-      haloRef.current = new mapsLib.Polyline({
-        strokeColor: haloColor,
-        strokeOpacity: haloOpacity,
-        strokeWeight: 9,
-        geodesic: true,
-        zIndex: 1,
-        map,
-      });
-    } else {
-      haloRef.current.setOptions({
-        strokeColor: haloColor,
-        strokeOpacity: haloOpacity,
-      });
-    }
-
-    if (!coreRef.current) {
-      coreRef.current = new mapsLib.Polyline({
-        strokeColor: coreColor,
-        strokeOpacity: 0.98,
-        strokeWeight: 5,
-        geodesic: true,
-        zIndex: 2,
-        map,
-      });
-    } else {
-      coreRef.current.setOptions({
-        strokeColor: coreColor,
-      });
-    }
-
-    const path = points.map((p) => ({ lat: p.lat, lng: p.lng }));
-    const visibleMap = points.length >= 2 ? map : null;
-    haloRef.current.setPath(path);
-    haloRef.current.setMap(visibleMap);
-    coreRef.current.setPath(path);
-    coreRef.current.setMap(visibleMap);
-
-    return () => {
-      if (haloRef.current) haloRef.current.setMap(null);
-      if (coreRef.current) coreRef.current.setMap(null);
-    };
-  }, [map, mapsLib, points, highContrast]);
-
-  useEffect(() => {
-    return () => {
-      if (haloRef.current) {
-        haloRef.current.setMap(null);
-        haloRef.current = null;
-      }
-      if (coreRef.current) {
-        coreRef.current.setMap(null);
-        coreRef.current = null;
-      }
-    };
-  }, []);
-
-  return null;
+interface MapCameraHandle {
+  zoomIn: () => void;
+  zoomOut: () => void;
+  fitRoute: () => void;
+  panToUser: () => void;
+  resetCompass: () => void;
 }
 
-function MapTypeSync({ mapType }: { mapType: 'roadmap' | 'hybrid' }) {
-  const map = useMap();
-  useEffect(() => {
-    if (!map) return;
-    map.setMapTypeId(mapType);
-  }, [map, mapType]);
-  return null;
-}
-
-function MapCameraSync({
-  currentPosition,
-  routePoints,
-  autoFollow,
-  isViewingHistory,
-  recenterTick,
-}: {
-  currentPosition: { lat: number; lng: number } | null;
-  routePoints: RoutePoint[];
-  autoFollow: boolean;
-  isViewingHistory: boolean;
-  recenterTick: number;
-}) {
+const MapCameraController = React.forwardRef<
+  MapCameraHandle,
+  {
+    mapType: 'roadmap' | 'hybrid';
+    darkMode: boolean;
+    hasCloudMapId: boolean;
+    currentPosition: { lat: number; lng: number } | null;
+    routePoints: RoutePoint[];
+    autoFollow: boolean;
+    isViewingHistory: boolean;
+    onHeadingChanged: (heading: number) => void;
+  }
+>(function MapCameraController(
+  {
+    mapType,
+    darkMode,
+    hasCloudMapId,
+    currentPosition,
+    routePoints,
+    autoFollow,
+    isViewingHistory,
+    onHeadingChanged,
+  },
+  ref
+) {
   const map = useMap();
   const coreLib = useMapsLibrary('core');
 
-  // Follow user smoothly at street-readable zoom (17) while tracking (unless user manually panned) or when recenter is tapped
+  // Sync map type and client-side minimalist theme smoothly without remounting the map
   useEffect(() => {
-    if (!map || !currentPosition || isViewingHistory) return;
-    if (autoFollow || recenterTick > 0) {
-      map.panTo(currentPosition);
-      const currentZoom = map.getZoom() ?? 15;
-      if (currentZoom < 16) {
-        map.setZoom(17);
-      }
+    if (!map) return;
+    map.setMapTypeId(mapType);
+    if (!hasCloudMapId) {
+      map.setOptions({
+        styles:
+          mapType === 'roadmap'
+            ? darkMode
+              ? CATATKU_DARK_MAP_STYLES
+              : CATATKU_LIGHT_MAP_STYLES
+            : null,
+      });
     }
-  }, [map, currentPosition, autoFollow, isViewingHistory, recenterTick]);
+  }, [map, mapType, darkMode, hasCloudMapId]);
 
-  // Fit bounds when inspecting a saved GPS route
+  // Keep Compass icon synced with map camera rotation and clean up listener reliably
   useEffect(() => {
-    if (!map || !coreLib || !isViewingHistory || routePoints.length === 0) return;
+    if (!map) return;
+    const listener = map.addListener('heading_changed', () => {
+      const h = map.getHeading();
+      onHeadingChanged(typeof h === 'number' && Number.isFinite(h) ? h : 0);
+    });
+    return () => {
+      listener.remove();
+    };
+  }, [map, onHeadingChanged]);
+
+  const fitRouteBounds = useCallback(() => {
+    if (!map || !coreLib || routePoints.length === 0) return;
     if (routePoints.length === 1) {
       map.panTo({ lat: routePoints[0].lat, lng: routePoints[0].lng });
       map.setZoom(17);
@@ -161,23 +126,77 @@ function MapCameraSync({
     for (const pt of routePoints) {
       bounds.extend({ lat: pt.lat, lng: pt.lng });
     }
-    map.fitBounds(bounds, 56);
-  }, [map, coreLib, isViewingHistory, routePoints]);
+    const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 1024;
+    map.fitBounds(bounds, {
+      top: 92,
+      right: 76,
+      bottom: 84,
+      left: isDesktop ? 424 : 36,
+    });
+  }, [map, coreLib, routePoints]);
+
+  const panToUserPosition = useCallback(() => {
+    if (!map || !currentPosition) return;
+    map.panTo(currentPosition);
+    const currentZoom = map.getZoom() ?? 15;
+    if (currentZoom < 16) {
+      map.setZoom(17);
+    }
+  }, [map, currentPosition]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      zoomIn: () => {
+        if (!map) return;
+        const z = map.getZoom() ?? 16;
+        map.setZoom(Math.min(20, z + 1));
+      },
+      zoomOut: () => {
+        if (!map) return;
+        const z = map.getZoom() ?? 16;
+        map.setZoom(Math.max(3, z - 1));
+      },
+      fitRoute: fitRouteBounds,
+      panToUser: panToUserPosition,
+      resetCompass: () => {
+        if (!map) return;
+        map.setHeading(0);
+        map.setTilt(0);
+        onHeadingChanged(0);
+      },
+    }),
+    [map, fitRouteBounds, panToUserPosition, onHeadingChanged]
+  );
+
+  // Follow user smoothly while followGps is active
+  useEffect(() => {
+    if (!map || !currentPosition || isViewingHistory) return;
+    if (autoFollow) {
+      panToUserPosition();
+    }
+  }, [map, currentPosition, autoFollow, isViewingHistory, panToUserPosition]);
+
+  // Auto-frame saved route bounds when opening a workout from history
+  useEffect(() => {
+    if (!isViewingHistory || routePoints.length === 0) return;
+    fitRouteBounds();
+  }, [isViewingHistory, routePoints, fitRouteBounds]);
 
   return null;
-}
+});
 
 function MapStatusOverlay() {
   const status = useApiLoadingStatus();
 
   if (status === APILoadingStatus.FAILED || status === APILoadingStatus.AUTH_FAILURE) {
     return (
-      <div className="absolute inset-0 z-20 bg-[#F1EDE4]/95 dark:bg-[#191F1C]/95 flex flex-col items-center justify-center p-6 text-center">
-        <MapPin className="w-8 h-8 text-[#B04437] mb-2" />
-        <p className="text-sm font-semibold text-[#232824] dark:text-[#ECEFE9]">
+      <div className="absolute inset-0 z-20 bg-[#F7F8F5]/95 dark:bg-[#181F1C]/95 flex flex-col items-center justify-center p-6 text-center">
+        <MapPin className="w-8 h-8 text-[#C46B60] mb-2" />
+        <p className="text-sm font-semibold text-[#344B40] dark:text-[#ECEFE9]">
           Peta Google Maps belum dapat dimuat
         </p>
-        <p className="text-xs text-[#666E67] dark:text-[#99A39B] mt-1 max-w-sm leading-relaxed">
+        <p className="text-xs text-[#6B7069] dark:text-[#9AA49D] mt-1 max-w-sm leading-relaxed">
           Periksa koneksi internet atau batas kuota kunci Google Maps Platform Anda. Anda tetap bisa mencatat olahraga secara manual.
         </p>
       </div>
@@ -187,65 +206,83 @@ function MapStatusOverlay() {
   return null;
 }
 
-export function RunningMap({
+export const RunningMap = React.memo(function RunningMap({
+  activityLabel,
   routePoints,
   currentPosition,
+  currentHeading = null,
+  gpsAccuracyMeters = null,
+  gpsSignal = 'idle',
+  gpsStatus = 'Siap melacak rute GPS Anda',
   currentStreet,
   isTracking,
   isPaused = false,
   isViewingHistory,
   viewingTitle,
+  viewingLocationLabel,
   onRequestLocation,
   onExitHistoryView,
+  onNavigateHome,
+  onOpenSettings,
   locatingGps,
   darkMode = false,
-  heightClassName = 'h-[400px] sm:h-[470px] lg:h-[520px]',
-  topRightOverlay,
+  heightClassName = 'h-[54svh] min-h-[380px] max-h-[520px] lg:h-[600px] xl:h-[640px]',
 }: RunningMapProps) {
   const [apiKey, setApiKey] = useState<string>(() => {
     return (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
   });
-  const [loadingKey, setLoadingKey] = useState<boolean>(
+  const [cloudMapId, setCloudMapId] = useState<string | null>(() =>
+    resolveProductionMapId(import.meta.env.VITE_GOOGLE_MAPS_MAP_ID as string | undefined)
+  );
+  const [loadingConfig, setLoadingConfig] = useState<boolean>(
     () => !import.meta.env.VITE_GOOGLE_MAPS_API_KEY
   );
-  const [recenterTick, setRecenterTick] = useState(0);
   const [mapType, setMapType] = useState<'roadmap' | 'hybrid'>('roadmap');
-  const [userPanned, setUserPanned] = useState(false);
+  const [followGps, setFollowGps] = useState(true);
+  const [mapHeading, setMapHeading] = useState(0);
 
-  // Tap-on-road inspector state so user can read ANY street name on the map
+  // Tap-on-road inspector state so user can read any street name on the map
   const [inspectedPoint, setInspectedPoint] = useState<{ lat: number; lng: number } | null>(null);
   const [inspectedStreet, setInspectedStreet] = useState<ReverseGeocodeResult | null>(null);
   const [inspectingRoad, setInspectingRoad] = useState(false);
   const inspectReqIdRef = useRef(0);
+  const cameraRef = useRef<MapCameraHandle | null>(null);
 
-  // Resume auto-follow automatically whenever a new tracking session starts
+  // Re-enable Follow GPS automatically whenever a new tracking session starts
   useEffect(() => {
     if (isTracking) {
-      setUserPanned(false);
+      setFollowGps(true);
     }
   }, [isTracking]);
 
+  // Fetch browser Maps config (API key + optional production Cloud Map ID)
   useEffect(() => {
-    if (apiKey) {
-      setLoadingKey(false);
+    if (apiKey && cloudMapId) {
+      setLoadingConfig(false);
       return;
     }
     let cancelled = false;
     fetch('/api/maps/config')
-      .then((res) => (res.ok ? res.json() : { apiKey: '' }))
-      .then((data: { apiKey?: string }) => {
+      .then((res) => (res.ok ? res.json() : { apiKey: '', mapId: '' }))
+      .then((data: { apiKey?: string; mapId?: string }) => {
         if (!cancelled) {
-          setApiKey(data.apiKey || '');
-          setLoadingKey(false);
+          if (!apiKey && data.apiKey) {
+            setApiKey(data.apiKey);
+          }
+          const resolvedId = resolveProductionMapId(data.mapId);
+          if (resolvedId) {
+            setCloudMapId(resolvedId);
+          }
+          setLoadingConfig(false);
         }
       })
       .catch(() => {
-        if (!cancelled) setLoadingKey(false);
+        if (!cancelled) setLoadingConfig(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [apiKey]);
+  }, [apiKey, cloudMapId]);
 
   const handleMapClick = useCallback(async (ev: MapMouseEvent) => {
     const latLng = ev.detail.latLng;
@@ -266,29 +303,91 @@ export function RunningMap({
     setInspectingRoad(false);
   }, []);
 
-  const handleRecenterClick = () => {
-    setUserPanned(false);
+  const handleClearInspected = useCallback(() => {
+    inspectReqIdRef.current += 1;
+    setInspectingRoad(false);
+    setInspectedPoint(null);
+    setInspectedStreet(null);
+  }, []);
+
+  const handleLocateMe = useCallback(() => {
     if (currentPosition) {
-      setRecenterTick((t) => t + 1);
+      cameraRef.current?.panToUser();
     }
     onRequestLocation();
-  };
+  }, [currentPosition, onRequestLocation]);
+
+  const handleToggleFollowGps = useCallback(() => {
+    setFollowGps((prev) => {
+      const next = !prev;
+      if (next && currentPosition) {
+        cameraRef.current?.panToUser();
+      }
+      return next;
+    });
+  }, [currentPosition]);
+
+  const handleToggleMapType = useCallback(() => {
+    setMapType((prev) => (prev === 'roadmap' ? 'hybrid' : 'roadmap'));
+  }, []);
+
+  const handleResetCompass = useCallback(() => {
+    cameraRef.current?.resetCompass();
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    cameraRef.current?.zoomIn();
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    cameraRef.current?.zoomOut();
+  }, []);
+
+  const handleFitRoute = useCallback(() => {
+    setFollowGps(false);
+    cameraRef.current?.fitRoute();
+  }, []);
+
+  const handleDragStart = useCallback(() => {
+    setFollowGps(false);
+  }, []);
 
   const startPoint = routePoints.length > 0 ? routePoints[0] : null;
   const endPoint =
-    isViewingHistory && routePoints.length > 1
-      ? routePoints[routePoints.length - 1]
-      : null;
-  const initialCenter =
-    currentPosition || (startPoint ? { lat: startPoint.lat, lng: startPoint.lng } : DEFAULT_CENTER);
+    isViewingHistory && routePoints.length > 1 ? routePoints[routePoints.length - 1] : null;
+  const hasRoute = routePoints.length >= 2;
 
-  if (loadingKey) {
+  const initialCenter = useMemo(
+    () =>
+      currentPosition ||
+      (startPoint ? { lat: startPoint.lat, lng: startPoint.lng } : DEFAULT_MAP_CENTER),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const historyFallbackStreet = useMemo<ReverseGeocodeResult | null>(() => {
+    if (!isViewingHistory) return null;
+    if (viewingLocationLabel) {
+      return {
+        streetName: viewingLocationLabel,
+        areaName: `${routePoints.length} titik GPS`,
+        formattedAddress: viewingLocationLabel,
+      };
+    }
+    return {
+      streetName: `${routePoints.length} titik GPS tercatat`,
+      areaName: '',
+      formattedAddress: '',
+    };
+  }, [isViewingHistory, viewingLocationLabel, routePoints.length]);
+
+  if (loadingConfig) {
     return (
       <div
-        className={`${heightClassName} w-full rounded-3xl bg-[#F1EDE4] dark:bg-[#1B221F] border border-[#2A261F]/8 dark:border-white/8 flex flex-col items-center justify-center gap-2.5 text-sm text-[#666E67] dark:text-[#99A39B]`}
+        className={`${heightClassName} w-full rounded-3xl bg-[#F7F8F5] dark:bg-[#181F1C] border border-[#344B40]/10 dark:border-white/10 flex flex-col items-center justify-center gap-2.5 text-sm text-[#6B7069] dark:text-[#9AA49D]`}
       >
-        <Loader2 className="w-6 h-6 animate-spin text-[#356857] dark:text-[#88CBB1]" />
-        <span>Menyiapkan peta interaktif Google Maps...</span>
+        <Loader2 className="w-6 h-6 animate-spin text-[#648675] dark:text-[#7EC8A9]" />
+        <span>Menyiapkan peta aktivitas CatatKu...</span>
       </div>
     );
   }
@@ -296,26 +395,28 @@ export function RunningMap({
   if (!apiKey) {
     return (
       <div
-        className={`${heightClassName} w-full rounded-3xl bg-[#F1EDE4] dark:bg-[#1B221F] border border-[#2A261F]/8 dark:border-white/8 flex flex-col items-center justify-center p-6 text-center`}
+        className={`${heightClassName} w-full rounded-3xl bg-[#F7F8F5] dark:bg-[#181F1C] border border-[#344B40]/10 dark:border-white/10 flex flex-col items-center justify-center p-6 text-center`}
       >
-        <MapPin className="w-8 h-8 text-[#356857] dark:text-[#88CBB1] mb-2" />
-        <p className="text-sm font-semibold text-[#232824] dark:text-[#ECEFE9]">
+        <MapPin className="w-8 h-8 text-[#648675] dark:text-[#7EC8A9] mb-2" />
+        <p className="text-sm font-semibold text-[#344B40] dark:text-[#ECEFE9]">
           Kunci Google Maps Platform belum terdeteksi
         </p>
-        <p className="text-xs text-[#666E67] dark:text-[#99A39B] mt-1 max-w-sm leading-relaxed">
+        <p className="text-xs text-[#6B7069] dark:text-[#9AA49D] mt-1 max-w-sm leading-relaxed">
           Pastikan kunci Google Maps sudah aktif di pengaturan proyek agar peta jalan interaktif dapat tampil. Pencatatan manual tetap tersedia.
         </p>
       </div>
     );
   }
 
-  const activeStreetDisplay = inspectedStreet || currentStreet;
+  const activeStreetDisplay =
+    inspectedStreet || (isViewingHistory ? historyFallbackStreet : currentStreet);
   const highContrastPolyline = darkMode || mapType === 'hybrid';
-  const showFollowResume = isTracking && userPanned;
+  const hasCloudMapId = Boolean(cloudMapId);
+  const effectiveCompassAngle = mapHeading !== 0 ? mapHeading : currentHeading ?? 0;
 
   return (
     <div
-      className={`relative ${heightClassName} w-full rounded-3xl overflow-hidden border border-[#2A261F]/10 dark:border-white/10 bg-[#EAE6DC] dark:bg-[#1A211D] shadow-[0_2px_12px_rgba(35,40,36,0.06)] transition-[height] duration-300`}
+      className={`relative ${heightClassName} w-full rounded-3xl overflow-hidden border border-[#344B40]/10 dark:border-white/10 bg-[#F7F8F5] dark:bg-[#161C19] shadow-[0_4px_20px_rgba(24,31,28,0.05)] transition-[height] duration-300`}
     >
       <APIProvider
         apiKey={apiKey}
@@ -324,220 +425,121 @@ export function RunningMap({
         libraries={['marker', 'maps', 'core']}
       >
         <GoogleMap
-          mapId="DEMO_MAP_ID"
-          colorScheme={darkMode ? 'DARK' : 'LIGHT'}
+          key={
+            hasCloudMapId
+              ? `cloud-${cloudMapId}-${darkMode ? 'dark' : 'light'}`
+              : 'catatku-minimal-map'
+          }
+          mapId={cloudMapId}
+          colorScheme={hasCloudMapId ? (darkMode ? 'DARK' : 'LIGHT') : undefined}
+          styles={
+            !hasCloudMapId && mapType === 'roadmap'
+              ? darkMode
+                ? CATATKU_DARK_MAP_STYLES
+                : CATATKU_LIGHT_MAP_STYLES
+              : undefined
+          }
           defaultCenter={initialCenter}
           defaultZoom={16}
           gestureHandling={isTracking ? 'greedy' : 'cooperative'}
-          mapTypeControl={false}
-          streetViewControl={false}
-          fullscreenControl={false}
-          zoomControl={true}
+          disableDefaultUI={true}
+          clickableIcons={false}
           onClick={handleMapClick}
-          onDragstart={() => {
-            if (isTracking) setUserPanned(true);
-          }}
+          onDragstart={handleDragStart}
           internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
           className="w-full h-full"
         >
-          <MapTypeSync mapType={mapType} />
-          <RoutePolyline points={routePoints} highContrast={highContrastPolyline} />
-
-          <MapCameraSync
+          <MapCameraController
+            ref={cameraRef}
+            mapType={mapType}
+            darkMode={darkMode}
+            hasCloudMapId={hasCloudMapId}
             currentPosition={currentPosition}
             routePoints={routePoints}
-            autoFollow={isTracking && !isPaused && !userPanned}
+            autoFollow={followGps && !isPaused && !isViewingHistory}
             isViewingHistory={isViewingHistory}
-            recenterTick={recenterTick}
+            onHeadingChanged={setMapHeading}
           />
 
-          {/* Start point marker */}
+          <GpsAccuracyCircle
+            center={currentPosition}
+            accuracyMeters={gpsAccuracyMeters}
+            visible={!isViewingHistory}
+            darkMode={darkMode}
+          />
+
+          <RoutePolyline points={routePoints} highContrast={highContrastPolyline} />
+
           {startPoint && (
-            <AdvancedMarker
+            <StartRouteMarker
               position={{ lat: startPoint.lat, lng: startPoint.lng }}
-              title="Titik Mulai"
-            >
-              <div className="h-8 w-8 rounded-full bg-[#356857] border-[3px] border-[#FAF8F4] shadow-md flex items-center justify-center text-[11px] font-bold text-white">
-                M
-              </div>
-            </AdvancedMarker>
+              showLabel={isViewingHistory}
+              useAdvancedMarker={hasCloudMapId}
+            />
           )}
 
-          {/* Finish point marker (when viewing saved history) */}
           {endPoint && (
-            <AdvancedMarker
+            <FinishRouteMarker
               position={{ lat: endPoint.lat, lng: endPoint.lng }}
-              title="Titik Selesai"
-            >
-              <div className="h-8 w-8 rounded-full bg-[#B04437] border-[3px] border-[#FAF8F4] shadow-md flex items-center justify-center text-[11px] font-bold text-white">
-                S
-              </div>
-            </AdvancedMarker>
+              showLabel={isViewingHistory}
+              useAdvancedMarker={hasCloudMapId}
+            />
           )}
 
-          {/* Modern live GPS position beacon */}
           {currentPosition && !isViewingHistory && (
-            <AdvancedMarker position={currentPosition} title="Posisi Anda Saat Ini">
-              <div className="relative flex items-center justify-center w-10 h-10">
-                {isTracking && !isPaused && (
-                  <span className="absolute inset-0 rounded-full bg-[#356857]/35 animate-gps-beacon" />
-                )}
-                <span className="absolute w-7 h-7 rounded-full bg-[#356857]/20" />
-                <div className="relative w-5 h-5 rounded-full bg-[#356857] border-[3px] border-white shadow-md flex items-center justify-center">
-                  <div className="w-1.5 h-1.5 rounded-full bg-white" />
-                </div>
-              </div>
-            </AdvancedMarker>
+            <UserPositionMarker
+              position={currentPosition}
+              heading={currentHeading}
+              isTracking={isTracking}
+              isPaused={isPaused}
+              signalLost={gpsSignal === 'lost' || gpsSignal === 'denied'}
+              useAdvancedMarker={hasCloudMapId}
+            />
           )}
 
-          {/* Inspected road pin (when user taps any street to read its name) */}
           {inspectedPoint && (
-            <AdvancedMarker position={inspectedPoint} title="Jalan yang Dipilih">
-              <Pin
-                background="#4E6E87"
-                borderColor="#294052"
-                glyphColor="#FFFFFF"
-                scale={0.92}
-              />
-            </AdvancedMarker>
+            <InspectedRoadMarker
+              position={inspectedPoint}
+              useAdvancedMarker={hasCloudMapId}
+            />
           )}
         </GoogleMap>
 
         <MapStatusOverlay />
       </APIProvider>
 
-      {/* Top Controls Overlay: Clean Peta/Satelit Toggle + Desktop-Only Optional Overlay */}
-      <div className="absolute top-3.5 left-3.5 right-3.5 z-10 flex items-start justify-between gap-2 pointer-events-none">
-        <div className="pointer-events-auto inline-flex items-center p-1 rounded-2xl bg-[#FAF8F4]/92 dark:bg-[#191F1C]/92 backdrop-blur-md border border-[#2A261F]/10 dark:border-white/10 shadow-sm">
-          <button
-            type="button"
-            onClick={() => setMapType('roadmap')}
-            className={`min-h-[34px] px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-              mapType === 'roadmap'
-                ? 'bg-[#356857] text-white'
-                : 'text-[#4F5852] dark:text-[#B4BEB7] hover:text-[#232824] dark:hover:text-white'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>Peta</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setMapType('hybrid')}
-            className={`min-h-[34px] px-3 rounded-xl text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              mapType === 'hybrid'
-                ? 'bg-[#356857] text-white'
-                : 'text-[#4F5852] dark:text-[#B4BEB7] hover:text-[#232824] dark:hover:text-white'
-            }`}
-          >
-            Satelit
-          </button>
-        </div>
+      <MapHeader
+        activityLabel={activityLabel}
+        isTracking={isTracking}
+        isPaused={isPaused}
+        isViewingHistory={isViewingHistory}
+        viewingTitle={viewingTitle}
+        onExitHistoryView={onExitHistoryView}
+        gpsSignal={gpsSignal}
+        gpsAccuracyMeters={gpsAccuracyMeters}
+        gpsStatus={gpsStatus}
+        activeStreet={activeStreetDisplay}
+        inspectedPoint={inspectedPoint}
+        inspectingRoad={inspectingRoad}
+        onClearInspected={handleClearInspected}
+        onNavigateHome={onNavigateHome}
+        onOpenSettings={onOpenSettings}
+      />
 
-        {topRightOverlay && (
-          <div className="pointer-events-auto hidden sm:flex items-center gap-2">
-            {topRightOverlay}
-          </div>
-        )}
-      </div>
-
-      {/* Saved Route Banner (when inspecting history) */}
-      {isViewingHistory && viewingTitle && (
-        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-10 max-w-[90%] rounded-2xl bg-[#232824]/90 dark:bg-[#141816]/92 text-[#FAF8F4] px-3.5 py-2 shadow-lg backdrop-blur-md flex items-center gap-2.5 text-xs">
-          <Navigation className="w-3.5 h-3.5 text-[#88CBB1] shrink-0" />
-          <span className="truncate font-medium">Rute: {viewingTitle}</span>
-          {onExitHistoryView && (
-            <button
-              type="button"
-              onClick={onExitHistoryView}
-              className="ml-1 rounded-lg bg-white/15 hover:bg-white/25 px-2 py-0.5 text-[11px] font-semibold cursor-pointer shrink-0 whitespace-nowrap"
-            >
-              Tutup
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Bottom Floating Street Reader & Locate Me Controls */}
-      <div className="absolute bottom-3.5 left-3.5 right-14 z-10 flex items-end justify-between gap-2 pointer-events-none">
-        <div className="pointer-events-auto max-w-[calc(100%-60px)] sm:max-w-sm rounded-2xl bg-[#FAF8F4]/92 dark:bg-[#191F1C]/92 backdrop-blur-md border border-[#2A261F]/10 dark:border-white/10 px-3.5 py-2.5 shadow-sm">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <p className="text-[11px] font-semibold text-[#356857] dark:text-[#88CBB1] flex items-center gap-1.5">
-                <MapPin className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  {inspectedPoint
-                    ? 'Jalan yang Dipilih'
-                    : isTracking
-                    ? 'Lokasi Saat Ini'
-                    : 'Info Jalan Peta'}
-                </span>
-              </p>
-              {inspectingRoad ? (
-                <p className="text-xs text-[#666E67] dark:text-[#99A39B] mt-0.5 flex items-center gap-1.5">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Membaca nama jalan...
-                </p>
-              ) : activeStreetDisplay ? (
-                <>
-                  <p className="text-xs sm:text-sm font-semibold text-[#232824] dark:text-[#ECEFE9] leading-snug mt-0.5 truncate">
-                    {activeStreetDisplay.streetName}
-                  </p>
-                  {activeStreetDisplay.areaName && (
-                    <p className="text-[11px] text-[#666E67] dark:text-[#99A39B] truncate">
-                      {activeStreetDisplay.areaName}
-                    </p>
-                  )}
-                </>
-              ) : (
-                <p className="text-xs text-[#666E67] dark:text-[#99A39B] mt-0.5 leading-snug">
-                  Ketuk titik di peta untuk membaca nama jalan, atau tekan Lokasi Saya.
-                </p>
-              )}
-            </div>
-            {inspectedPoint && (
-              <button
-                type="button"
-                onClick={() => {
-                  inspectReqIdRef.current += 1;
-                  setInspectingRoad(false);
-                  setInspectedPoint(null);
-                  setInspectedStreet(null);
-                }}
-                className="min-h-[30px] min-w-[30px] rounded-xl flex items-center justify-center text-[#666E67] dark:text-[#99A39B] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
-                aria-label="Tutup info jalan"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleRecenterClick}
-          disabled={locatingGps}
-          className={`pointer-events-auto min-h-[44px] px-3.5 rounded-2xl backdrop-blur-md border shadow-sm text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap transition-colors ${
-            showFollowResume
-              ? 'bg-[#356857] border-[#356857] text-white hover:bg-[#295345]'
-              : 'bg-[#FAF8F4]/92 dark:bg-[#191F1C]/92 border-[#2A261F]/10 dark:border-white/10 text-[#232824] dark:text-[#ECEFE9] hover:bg-[#F1EDE4] dark:hover:bg-[#252D28]'
-          }`}
-          title={showFollowResume ? 'Kembali ikuti posisi GPS Anda' : 'Pusatkan ke lokasi GPS saya'}
-        >
-          {locatingGps ? (
-            <Loader2 className="w-4 h-4 animate-spin text-[#356857] dark:text-[#88CBB1]" />
-          ) : (
-            <Crosshair
-              className={`w-4 h-4 ${
-                showFollowResume ? 'text-white' : 'text-[#356857] dark:text-[#88CBB1]'
-              }`}
-            />
-          )}
-          <span className={showFollowResume ? 'inline' : 'hidden sm:inline'}>
-            {showFollowResume ? 'Ikuti Posisi' : 'Lokasi Saya'}
-          </span>
-        </button>
-      </div>
+      <MapControls
+        mapType={mapType}
+        onToggleMapType={handleToggleMapType}
+        mapHeading={effectiveCompassAngle}
+        onResetCompass={handleResetCompass}
+        followGps={followGps}
+        onToggleFollowGps={handleToggleFollowGps}
+        hasRoute={hasRoute}
+        locatingGps={locatingGps}
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
+        onFitRoute={handleFitRoute}
+        onLocateMe={handleLocateMe}
+      />
     </div>
   );
-}
+});

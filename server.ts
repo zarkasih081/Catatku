@@ -145,11 +145,17 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Google Maps browser API key config (only exposes browser-scoped VITE_GOOGLE_MAPS_API_KEY)
+  // Google Maps browser config (only exposes browser-scoped API key and optional Cloud Map ID)
   app.get('/api/maps/config', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const apiKey = process.env.VITE_GOOGLE_MAPS_API_KEY || '';
-    res.json({ apiKey });
+    const rawMapId = (
+      process.env.VITE_GOOGLE_MAPS_MAP_ID ||
+      process.env.GOOGLE_MAPS_MAP_ID ||
+      ''
+    ).trim();
+    const mapId = rawMapId && rawMapId.toUpperCase() !== 'DEMO_MAP_ID' ? rawMapId : '';
+    res.json({ apiKey, mapId });
   });
 
   // Server-side Reverse Geocoding proxy (strictly uses server-only GOOGLE_MAPS_API_KEY)

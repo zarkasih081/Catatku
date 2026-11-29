@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RoutePoint, WorkoutType } from '../types';
 import {
+  classifyGpsAccuracy,
   evaluateGpsSegment,
   haversineDistanceKm,
+  isDuplicateGpsSample,
   reverseGeocodeStreet,
   simplifyRoutePoints,
 } from '../utils/geo';
-import type { ReverseGeocodeResult } from '../utils/geo';
+import type { GpsSignalQuality, ReverseGeocodeResult } from '../utils/geo';
 
 export interface WorkoutTrackerController {
   selectedType: WorkoutType;
@@ -20,9 +22,12 @@ export interface WorkoutTrackerController {
   resetIndoorSets: () => void;
   routePoints: RoutePoint[];
   currentPosition: { lat: number; lng: number } | null;
+  currentHeading: number | null;
   currentStreet: ReverseGeocodeResult | null;
   sessionStreets: string[];
   gpsStatus: string;
+  gpsAccuracyMeters: number | null;
+  gpsSignal: GpsSignalQuality;
   locatingGps: boolean;
   startTracking: () => void;
   togglePause: () => void;
@@ -42,6 +47,14 @@ export interface WorkoutTrackerController {
 
 const GPS_WORKOUT_TYPES: WorkoutType[] = ['lari', 'jalan', 'sepeda'];
 const MAX_STORED_ROUTE_POINTS = 500;
+const GPS_SIGNAL_LOSS_TIMEOUT_MS = 15000;
+
+function extractValidHeading(heading: number | null | undefined): number | null {
+  if (typeof heading !== 'number' || !Number.isFinite(heading) || heading < 0 || heading > 360) {
+    return null;
+  }
+  return heading;
+}
 
 export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTrackerController {
   const [selectedType, setSelectedType] = useState<WorkoutType>('lari');
@@ -52,24 +65,42 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
   const [indoorSets, setIndoorSets] = useState(0);
   const [routePoints, setRoutePoints] = useState<RoutePoint[]>([]);
   const [currentPosition, setCurrentPosition] = useState<{ lat: number; lng: number } | null>(null);
+  const [currentHeading, setCurrentHeading] = useState<number | null>(null);
   const [currentStreet, setCurrentStreet] = useState<ReverseGeocodeResult | null>(null);
   const [sessionStreets, setSessionStreets] = useState<string[]>([]);
   const [gpsStatus, setGpsStatus] = useState<string>('Siap melacak rute GPS Anda');
+  const [gpsAccuracyMeters, setGpsAccuracyMeters] = useState<number | null>(null);
+  const [gpsSignal, setGpsSignal] = useState<GpsSignalQuality>('idle');
   const [locatingGps, setLocatingGps] = useState(false);
 
   const watchIdRef = useRef<number | null>(null);
+  const routePointsRef = useRef<RoutePoint[]>([]);
   const lastGeocodePosRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
+  const lastGpsCallbackAtRef = useRef<number | null>(null);
   const isPausedRef = useRef(false);
+  const isTrackingRef = useRef(false);
   const selectedTypeRef = useRef<WorkoutType>(selectedType);
   const justResumedFromPauseRef = useRef(false);
+  const mountedRef = useRef(true);
 
   // Wall-clock refs so elapsed timer never drifts when screen locks or tab sleeps
   const accumulatedMsRef = useRef(0);
   const activeStartMsRef = useRef<number | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     isPausedRef.current = isPaused;
   }, [isPaused]);
+
+  useEffect(() => {
+    isTrackingRef.current = isTracking;
+  }, [isTracking]);
 
   useEffect(() => {
     selectedTypeRef.current = selectedType;
@@ -108,6 +139,25 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     };
   }, [isTracking, isPaused, computeCurrentElapsedSeconds]);
 
+  // GPS signal loss watchdog while actively tracking an outdoor workout
+  useEffect(() => {
+    const usesGps = GPS_WORKOUT_TYPES.includes(selectedType);
+    if (!isTracking || isPaused || !usesGps) return;
+
+    const watchdog = window.setInterval(() => {
+      const lastFixAt = lastGpsCallbackAtRef.current;
+      if (lastFixAt === null) return;
+      if (Date.now() - lastFixAt > GPS_SIGNAL_LOSS_TIMEOUT_MS) {
+        setGpsSignal((curr) => (curr === 'denied' ? curr : 'lost'));
+        setGpsStatus('Sinyal GPS terputus · menunggu koneksi kembali');
+      }
+    }, 3000);
+
+    return () => {
+      window.clearInterval(watchdog);
+    };
+  }, [isTracking, isPaused, selectedType]);
+
   const stopGpsWatch = useCallback(() => {
     if (watchIdRef.current !== null && 'geolocation' in navigator) {
       navigator.geolocation.clearWatch(watchIdRef.current);
@@ -125,7 +175,7 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
   const fetchStreetForCoords = useCallback(
     async (lat: number, lng: number, recordInSession: boolean) => {
       const res = await reverseGeocodeStreet(lat, lng);
-      if (!res) return;
+      if (!res || !mountedRef.current) return;
       setCurrentStreet(res);
       if (recordInSession && res.streetName) {
         setSessionStreets((prev) =>
@@ -136,27 +186,137 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     []
   );
 
+  const startGpsWatch = useCallback(() => {
+    if (!('geolocation' in navigator)) {
+      setGpsSignal('idle');
+      setGpsStatus('GPS tidak tersedia — durasi tetap direkam');
+      return;
+    }
+
+    stopGpsWatch();
+    lastGpsCallbackAtRef.current = Date.now();
+    setGpsSignal('searching');
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (!mountedRef.current) return;
+
+        const now = Date.now();
+        lastGpsCallbackAtRef.current = now;
+
+        const nextPt: RoutePoint = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          timestamp: now,
+        };
+        const roundedAccuracy = Math.round(pos.coords.accuracy);
+        const validHeading = extractValidHeading(pos.coords.heading);
+
+        setCurrentPosition({ lat: nextPt.lat, lng: nextPt.lng });
+        if (validHeading !== null) {
+          setCurrentHeading(validHeading);
+        }
+        setGpsAccuracyMeters(roundedAccuracy);
+        setGpsSignal(classifyGpsAccuracy(roundedAccuracy));
+        setGpsStatus(`GPS aktif · akurasi ±${roundedAccuracy} m`);
+
+        if (!isTrackingRef.current || isPausedRef.current) return;
+        if (pos.coords.accuracy > 65) return;
+
+        // Compute route update purely outside React state updaters to avoid StrictMode side effects & duplicates
+        const prevPoints = routePointsRef.current;
+
+        if (prevPoints.length === 0) {
+          justResumedFromPauseRef.current = false;
+          const nextPoints = [nextPt];
+          routePointsRef.current = nextPoints;
+          setRoutePoints(nextPoints);
+          lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: now };
+          void fetchStreetForCoords(nextPt.lat, nextPt.lng, true);
+          return;
+        }
+
+        const lastPt = prevPoints[prevPoints.length - 1];
+        if (isDuplicateGpsSample(lastPt, nextPt)) {
+          return;
+        }
+
+        // After resuming from Pause, anchor at the new GPS fix without adding straight-line gap distance
+        if (justResumedFromPauseRef.current) {
+          justResumedFromPauseRef.current = false;
+          const nextPoints = [...prevPoints, nextPt];
+          routePointsRef.current = nextPoints;
+          setRoutePoints(nextPoints);
+          lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: now };
+          return;
+        }
+
+        const evaluation = evaluateGpsSegment(lastPt, nextPt, selectedTypeRef.current);
+        if (!evaluation.accepted) return;
+
+        const nextPoints = [...prevPoints, nextPt];
+        routePointsRef.current = nextPoints;
+        setRoutePoints(nextPoints);
+        setDistanceKm((d) => d + evaluation.distanceKm);
+
+        const lastGeo = lastGeocodePosRef.current;
+        const distFromLastGeo = lastGeo ? haversineDistanceKm(lastGeo, nextPt) : 999;
+        if (!lastGeo || (distFromLastGeo >= 0.08 && now - lastGeo.at >= 20000)) {
+          lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: now };
+          void fetchStreetForCoords(nextPt.lat, nextPt.lng, true);
+        }
+      },
+      (err) => {
+        if (!mountedRef.current) return;
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsSignal('denied');
+          setGpsAccuracyMeters(null);
+          setGpsStatus('Izin lokasi ditolak · timer tetap berjalan');
+        } else {
+          setGpsSignal('lost');
+          setGpsStatus('Sinyal GPS melemah atau terputus · mencoba menghubungkan ulang');
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+    );
+  }, [stopGpsWatch, fetchStreetForCoords]);
+
   const requestSingleLocation = useCallback(() => {
     if (!('geolocation' in navigator)) {
+      setGpsSignal('idle');
       setGpsStatus('Perangkat atau browser ini tidak mendukung GPS.');
       onToast('Browser tidak mendukung fitur GPS.');
       return;
     }
     setLocatingGps(true);
+    setGpsSignal('searching');
     setGpsStatus('Mencari sinyal GPS Anda...');
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        if (!mountedRef.current) return;
         const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        const roundedAccuracy = Math.round(pos.coords.accuracy);
+        const validHeading = extractValidHeading(pos.coords.heading);
+
         setCurrentPosition(coords);
+        if (validHeading !== null) {
+          setCurrentHeading(validHeading);
+        }
+        setGpsAccuracyMeters(roundedAccuracy);
+        setGpsSignal(classifyGpsAccuracy(roundedAccuracy));
         setLocatingGps(false);
-        setGpsStatus(`GPS aktif · akurasi ±${Math.round(pos.coords.accuracy)} m`);
+        setGpsStatus(`GPS aktif · akurasi ±${roundedAccuracy} m`);
         void fetchStreetForCoords(coords.lat, coords.lng, false);
       },
       (err) => {
+        if (!mountedRef.current) return;
         setLocatingGps(false);
+        setGpsAccuracyMeters(null);
         if (err.code === err.PERMISSION_DENIED) {
+          setGpsSignal('denied');
           setGpsStatus('Izin lokasi GPS ditolak. Aktifkan izin lokasi atau gunakan Catat Manual.');
         } else {
+          setGpsSignal('lost');
           setGpsStatus('Sinyal GPS belum tersedia. Coba di ruang terbuka atau gunakan Catat Manual.');
         }
       },
@@ -168,104 +328,62 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     accumulatedMsRef.current = 0;
     activeStartMsRef.current = Date.now();
     justResumedFromPauseRef.current = false;
+    routePointsRef.current = [];
+    lastGeocodePosRef.current = null;
+    lastGpsCallbackAtRef.current = null;
 
     setElapsedSeconds(0);
     setDistanceKm(0);
     setIndoorSets(0);
     setRoutePoints([]);
     setSessionStreets([]);
-    lastGeocodePosRef.current = null;
+    isPausedRef.current = false;
+    isTrackingRef.current = true;
     setIsPaused(false);
     setIsTracking(true);
 
     const usesGps = GPS_WORKOUT_TYPES.includes(selectedType);
     if (!usesGps) {
+      setGpsSignal('idle');
       setGpsStatus('Timer latihan dalam ruangan aktif');
       return;
     }
 
-    if (!('geolocation' in navigator)) {
-      setGpsStatus('GPS tidak tersedia — durasi tetap direkam');
-      return;
-    }
-
     setGpsStatus('Menghubungkan GPS & melacak rute...');
-    stopGpsWatch();
-
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (pos) => {
-        const nextPt: RoutePoint = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          timestamp: Date.now(),
-        };
-        setCurrentPosition({ lat: nextPt.lat, lng: nextPt.lng });
-        setGpsStatus(`GPS aktif · akurasi ±${Math.round(pos.coords.accuracy)} m`);
-
-        if (isPausedRef.current) return;
-        if (pos.coords.accuracy > 65) return;
-
-        setRoutePoints((prev) => {
-          if (prev.length === 0) {
-            justResumedFromPauseRef.current = false;
-            lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: Date.now() };
-            void fetchStreetForCoords(nextPt.lat, nextPt.lng, true);
-            return [nextPt];
-          }
-
-          // After resuming from Pause, anchor at the new GPS fix without adding straight-line gap distance
-          if (justResumedFromPauseRef.current) {
-            justResumedFromPauseRef.current = false;
-            lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: Date.now() };
-            return [...prev, nextPt];
-          }
-
-          const last = prev[prev.length - 1];
-          const evaluation = evaluateGpsSegment(last, nextPt, selectedTypeRef.current);
-          if (!evaluation.accepted) return prev;
-
-          setDistanceKm((d) => d + evaluation.distanceKm);
-
-          const lastGeo = lastGeocodePosRef.current;
-          const now = Date.now();
-          const distFromLastGeo = lastGeo ? haversineDistanceKm(lastGeo, nextPt) : 999;
-          if (!lastGeo || (distFromLastGeo >= 0.08 && now - lastGeo.at >= 20000)) {
-            lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: now };
-            void fetchStreetForCoords(nextPt.lat, nextPt.lng, true);
-          }
-
-          return [...prev, nextPt];
-        });
-      },
-      (err) => {
-        if (err.code === err.PERMISSION_DENIED) {
-          setGpsStatus('Izin lokasi ditolak · timer tetap berjalan');
-        } else {
-          setGpsStatus('Mencari sinyal GPS... pastikan lokasi perangkat aktif');
-        }
-      },
-      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
-    );
-  }, [selectedType, stopGpsWatch, fetchStreetForCoords]);
+    startGpsWatch();
+  }, [selectedType, startGpsWatch]);
 
   const togglePause = useCallback(() => {
-    setIsPaused((prevPaused) => {
-      if (!prevPaused) {
-        // Transitioning Running -> Paused: lock in elapsed milliseconds
-        if (activeStartMsRef.current !== null) {
-          accumulatedMsRef.current += Math.max(0, Date.now() - activeStartMsRef.current);
-          activeStartMsRef.current = null;
-        }
-        setElapsedSeconds(Math.floor(accumulatedMsRef.current / 1000));
-        return true;
-      } else {
-        // Transitioning Paused -> Running: restart clock & skip phantom jump distance
-        activeStartMsRef.current = Date.now();
-        justResumedFromPauseRef.current = true;
-        return false;
+    const usesGps = GPS_WORKOUT_TYPES.includes(selectedTypeRef.current);
+
+    if (!isPausedRef.current) {
+      // Transitioning Running -> Paused: lock in elapsed ms and stop GPS watch to conserve battery
+      if (activeStartMsRef.current !== null) {
+        accumulatedMsRef.current += Math.max(0, Date.now() - activeStartMsRef.current);
+        activeStartMsRef.current = null;
       }
-    });
-  }, []);
+      isPausedRef.current = true;
+      setElapsedSeconds(Math.floor(accumulatedMsRef.current / 1000));
+      setIsPaused(true);
+
+      if (usesGps) {
+        stopGpsWatch();
+        lastGpsCallbackAtRef.current = null;
+        setGpsStatus('Pelacakan GPS dijeda (hemat baterai)');
+      }
+    } else {
+      // Transitioning Paused -> Running: restart clock & GPS watch without phantom jump distance
+      activeStartMsRef.current = Date.now();
+      justResumedFromPauseRef.current = true;
+      isPausedRef.current = false;
+      setIsPaused(false);
+
+      if (usesGps) {
+        setGpsStatus('Menyambungkan kembali sinyal GPS...');
+        startGpsWatch();
+      }
+    }
+  }, [stopGpsWatch, startGpsWatch]);
 
   const stopForSave = useCallback(() => {
     if (activeStartMsRef.current !== null) {
@@ -278,6 +396,9 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     );
 
     stopGpsWatch();
+    lastGpsCallbackAtRef.current = null;
+    isPausedRef.current = false;
+    isTrackingRef.current = false;
     setIsTracking(false);
     setIsPaused(false);
     setElapsedSeconds(finalElapsedSeconds);
@@ -286,7 +407,7 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
       type: selectedType,
       elapsedSeconds: finalElapsedSeconds,
       distanceKm,
-      routePoints: simplifyRoutePoints(routePoints, MAX_STORED_ROUTE_POINTS),
+      routePoints: simplifyRoutePoints(routePointsRef.current, MAX_STORED_ROUTE_POINTS),
       sessionStreets,
       currentStreet,
       indoorSets,
@@ -296,7 +417,6 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     selectedType,
     elapsedSeconds,
     distanceKm,
-    routePoints,
     sessionStreets,
     currentStreet,
     indoorSets,
@@ -307,6 +427,10 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     accumulatedMsRef.current = 0;
     activeStartMsRef.current = null;
     justResumedFromPauseRef.current = false;
+    routePointsRef.current = [];
+    lastGpsCallbackAtRef.current = null;
+    isPausedRef.current = false;
+    isTrackingRef.current = false;
     setIsTracking(false);
     setIsPaused(false);
     setElapsedSeconds(0);
@@ -314,6 +438,7 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     setIndoorSets(0);
     setRoutePoints([]);
     setSessionStreets([]);
+    setGpsSignal('idle');
     setGpsStatus('Sesi dibatalkan · siap melacak kembali');
     onToast('Sesi pelacakan dibatalkan.');
   }, [stopGpsWatch, onToast]);
@@ -322,11 +447,16 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     accumulatedMsRef.current = 0;
     activeStartMsRef.current = null;
     justResumedFromPauseRef.current = false;
+    routePointsRef.current = [];
+    lastGpsCallbackAtRef.current = null;
+    isPausedRef.current = false;
+    isTrackingRef.current = false;
     setElapsedSeconds(0);
     setDistanceKm(0);
     setIndoorSets(0);
     setRoutePoints([]);
     setSessionStreets([]);
+    setGpsSignal('idle');
     setGpsStatus('Siap melacak rute GPS Anda');
   }, []);
 
@@ -350,9 +480,12 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     resetIndoorSets,
     routePoints,
     currentPosition,
+    currentHeading,
     currentStreet,
     sessionStreets,
     gpsStatus,
+    gpsAccuracyMeters,
+    gpsSignal,
     locatingGps,
     startTracking,
     togglePause,
@@ -362,4 +495,3 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     requestSingleLocation,
   };
 }
-

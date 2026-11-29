@@ -1,14 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyGpsAccuracy,
   computeRouteDistanceKm,
   estimateCalories,
   evaluateGpsSegment,
   formatDurationClock,
   formatPace,
   haversineDistanceKm,
+  isDuplicateGpsSample,
   simplifyRoutePoints,
 } from '../src/utils/geo';
+import { resolveProductionMapId } from '../src/components/maps/mapStyles';
 import type { RoutePoint } from '../src/types';
 
 describe('geo utilities', () => {
@@ -90,5 +93,42 @@ describe('geo utilities', () => {
     assert.ok(computeRouteDistanceKm(pts) > 0.99 && computeRouteDistanceKm(pts) < 1.01);
     assert.ok(estimateCalories('lari', 1800, 5) > 300);
     assert.ok(estimateCalories('latihan', 1800, 0) > 150);
+  });
+
+  it('classifies GPS accuracy into strong, fair, and weak signal tiers', () => {
+    assert.equal(classifyGpsAccuracy(8), 'strong');
+    assert.equal(classifyGpsAccuracy(15), 'strong');
+    assert.equal(classifyGpsAccuracy(28), 'fair');
+    assert.equal(classifyGpsAccuracy(40), 'fair');
+    assert.equal(classifyGpsAccuracy(55), 'weak');
+    assert.equal(classifyGpsAccuracy(null), 'weak');
+    assert.equal(classifyGpsAccuracy(0), 'weak');
+  });
+
+  it('resolves production Map IDs while strictly rejecting DEMO_MAP_ID', () => {
+    assert.equal(resolveProductionMapId(undefined), null);
+    assert.equal(resolveProductionMapId(''), null);
+    assert.equal(resolveProductionMapId('   '), null);
+    assert.equal(resolveProductionMapId('DEMO_MAP_ID'), null);
+    assert.equal(resolveProductionMapId('demo_map_id'), null);
+    assert.equal(resolveProductionMapId('  8e0a97af9386fef  '), '8e0a97af9386fef');
+  });
+
+  it('deduplicates rapid, replayed, or identical GPS coordinate callbacks', () => {
+    const first: RoutePoint = { lat: -6.2088, lng: 106.8456, timestamp: 10000 };
+    assert.equal(isDuplicateGpsSample(null, first), false);
+
+    // Same timestamp or older timestamp
+    assert.equal(isDuplicateGpsSample(first, { lat: -6.209, lng: 106.846, timestamp: 10000 }), true);
+    assert.equal(isDuplicateGpsSample(first, { lat: -6.209, lng: 106.846, timestamp: 9500 }), true);
+
+    // Identical coordinates even after time passes
+    assert.equal(isDuplicateGpsSample(first, { lat: -6.2088, lng: 106.8456, timestamp: 13000 }), true);
+
+    // Rapid callback under minIntervalMs (400ms)
+    assert.equal(isDuplicateGpsSample(first, { lat: -6.2089, lng: 106.8457, timestamp: 10200 }), true);
+
+    // Genuine new GPS fix
+    assert.equal(isDuplicateGpsSample(first, { lat: -6.2089, lng: 106.8457, timestamp: 11500 }), false);
   });
 });
