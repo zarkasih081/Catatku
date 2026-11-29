@@ -1,0 +1,12 @@
+{
+  "name": "Remix CatatKu — Catatan \u0026 Jadwal Belajar",
+  "description": "Aplikasi catatan, tugas harian, jadwal praktis, voice-to-text, scan foto catatan, timer Pomodoro, serta ringkasan dan kuis belajar AI bergaya Android Material You.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

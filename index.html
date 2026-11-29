@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>CatatKu — Catatan & Jadwal Belajar</title>
+    <meta
+      name="description"
+      content="Ruang produktivitas modern minimalis untuk catatan, tugas harian, kalender jadwal, fokus Pomodoro, kuis belajar AI, dan pelacakan olahraga berbasis GPS."
+    />
+    <meta property="og:title" content="CatatKu — Catatan & Jadwal Belajar" />
+    <meta
+      property="og:description"
+      content="Ruang produktivitas modern minimalis untuk catatan, tugas harian, kalender jadwal, fokus Pomodoro, kuis belajar AI, dan pelacakan olahraga berbasis GPS."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#FAF8F4" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="CatatKu" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="256x256" href="/brand-mark.png" />
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('catatku_settings_v1');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && parsed.theme === 'dark') {
+              document.documentElement.classList.add('dark');
+              var meta = document.querySelector('meta[name="theme-color"]');
+              if (meta) meta.setAttribute('content', '#141816');
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#FAF8F4] text-[#232824] dark:bg-[#141816] dark:text-[#ECEFE9] antialiased selection:bg-[#DFECE6] selection:text-[#163B2F] dark:selection:bg-[#1E3E33] dark:selection:text-[#DCEFE6]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
