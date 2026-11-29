@@ -7,6 +7,22 @@ export interface ReverseGeocodeResult {
 }
 
 const EARTH_RADIUS_KM = 6371;
+const MIN_GPS_STEP_KM = 0.005; // 5 meters to reject stationary jitter
+const MAX_GPS_STEP_KM = 0.25; // 250 meters max single-sample jump
+
+export const MAX_ACTIVITY_SPEED_KMH: Record<WorkoutType, number> = {
+  lari: 28,
+  jalan: 14,
+  sepeda: 65,
+  latihan: 25,
+};
+
+export interface GpsSegmentEvaluation {
+  accepted: boolean;
+  distanceKm: number;
+  speedKmh: number;
+  reason?: 'jitter' | 'jump' | 'speed_spike' | 'invalid_time';
+}
 
 export function haversineDistanceKm(
   a: { lat: number; lng: number },
@@ -20,9 +36,64 @@ export function haversineDistanceKm(
 
   const sinLat = Math.sin(dLat / 2);
   const sinLng = Math.sin(dLng / 2);
-  const h = sinLat * sinLat + Math.cos(lat1) * Math.cos(lat2) * sinLng * sinLng;
+  const hRaw = sinLat * sinLat + Math.cos(lat1) * Math.cos(lat2) * sinLng * sinLng;
+  const h = Math.min(1, Math.max(0, hRaw));
   const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
   return EARTH_RADIUS_KM * c;
+}
+
+/**
+ * Evaluates whether a newly sampled GPS coordinate represents genuine movement
+ * or an outlier (stationary jitter, teleport jump, or impossible speed spike).
+ */
+export function evaluateGpsSegment(
+  prev: RoutePoint,
+  next: RoutePoint,
+  workoutType: WorkoutType
+): GpsSegmentEvaluation {
+  const distanceKm = haversineDistanceKm(prev, next);
+  if (distanceKm < MIN_GPS_STEP_KM) {
+    return { accepted: false, distanceKm, speedKmh: 0, reason: 'jitter' };
+  }
+  if (distanceKm > MAX_GPS_STEP_KM) {
+    return { accepted: false, distanceKm, speedKmh: Infinity, reason: 'jump' };
+  }
+
+  const dtSeconds = (next.timestamp - prev.timestamp) / 1000;
+  if (dtSeconds <= 0) {
+    return { accepted: false, distanceKm, speedKmh: Infinity, reason: 'invalid_time' };
+  }
+
+  const effectiveSeconds = Math.max(dtSeconds, 0.5);
+  const speedKmh = (distanceKm / effectiveSeconds) * 3600;
+  const maxSpeed = MAX_ACTIVITY_SPEED_KMH[workoutType] ?? 28;
+  if (speedKmh > maxSpeed) {
+    return { accepted: false, distanceKm, speedKmh, reason: 'speed_spike' };
+  }
+
+  return { accepted: true, distanceKm, speedKmh };
+}
+
+/**
+ * Preserves route endpoints while evenly decimating long tracks so localStorage
+ * stays fast and well below browser storage quotas.
+ */
+export function simplifyRoutePoints(points: RoutePoint[], maxPoints = 500): RoutePoint[] {
+  if (maxPoints < 2 || points.length <= maxPoints) {
+    return points;
+  }
+  const result: RoutePoint[] = [points[0]];
+  const interiorSlots = maxPoints - 2;
+  const step = (points.length - 2) / interiorSlots;
+  for (let i = 0; i < interiorSlots; i++) {
+    const idx = Math.min(points.length - 2, Math.max(1, Math.round(1 + i * step)));
+    const pt = points[idx];
+    if (pt !== result[result.length - 1]) {
+      result.push(pt);
+    }
+  }
+  result.push(points[points.length - 1]);
+  return result;
 }
 
 export function computeRouteDistanceKm(points: RoutePoint[]): number {
@@ -85,15 +156,18 @@ export function estimateCalories(
 /**
  * Calls our server-side Reverse Geocoding proxy so the user can read exact street names
  * without browser CORS blocks or legacy JS Geocoder failures.
- * Includes Tier 2 Google Maps Platform quota exhaustion detection.
+ * Includes Tier 2 Google Maps Platform quota exhaustion detection and an 8s timeout guard.
  */
 export async function reverseGeocodeStreet(
   lat: number,
   lng: number
 ): Promise<ReverseGeocodeResult | null> {
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), 8000);
   try {
     const res = await fetch(
-      `/api/maps/reverse-geocode?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
+      `/api/maps/reverse-geocode?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`,
+      { signal: controller.signal }
     );
 
     if (res.status === 429) {
@@ -121,5 +195,8 @@ export async function reverseGeocodeStreet(
     };
   } catch {
     return null;
+  } finally {
+    globalThis.clearTimeout(timeoutId);
   }
 }
+

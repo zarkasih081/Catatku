@@ -216,6 +216,7 @@ export function RunningMap({
   const [inspectedPoint, setInspectedPoint] = useState<{ lat: number; lng: number } | null>(null);
   const [inspectedStreet, setInspectedStreet] = useState<ReverseGeocodeResult | null>(null);
   const [inspectingRoad, setInspectingRoad] = useState(false);
+  const inspectReqIdRef = useRef(0);
 
   // Resume auto-follow automatically whenever a new tracking session starts
   useEffect(() => {
@@ -249,10 +250,12 @@ export function RunningMap({
   const handleMapClick = useCallback(async (ev: MapMouseEvent) => {
     const latLng = ev.detail.latLng;
     if (!latLng) return;
+    const reqId = ++inspectReqIdRef.current;
     const coords = { lat: latLng.lat, lng: latLng.lng };
     setInspectedPoint(coords);
     setInspectingRoad(true);
     const result = await reverseGeocodeStreet(coords.lat, coords.lng);
+    if (inspectReqIdRef.current !== reqId) return;
     setInspectedStreet(
       result || {
         streetName: 'Koordinat dipilih',
@@ -496,6 +499,8 @@ export function RunningMap({
               <button
                 type="button"
                 onClick={() => {
+                  inspectReqIdRef.current += 1;
+                  setInspectingRoad(false);
                   setInspectedPoint(null);
                   setInspectedStreet(null);
                 }}

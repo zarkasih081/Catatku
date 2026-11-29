@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RoutePoint, WorkoutType } from '../types';
-import { haversineDistanceKm, reverseGeocodeStreet } from '../utils/geo';
+import {
+  evaluateGpsSegment,
+  haversineDistanceKm,
+  reverseGeocodeStreet,
+  simplifyRoutePoints,
+} from '../utils/geo';
 import type { ReverseGeocodeResult } from '../utils/geo';
 
 export interface WorkoutTrackerController {
@@ -36,6 +41,7 @@ export interface WorkoutTrackerController {
 }
 
 const GPS_WORKOUT_TYPES: WorkoutType[] = ['lari', 'jalan', 'sepeda'];
+const MAX_STORED_ROUTE_POINTS = 500;
 
 export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTrackerController {
   const [selectedType, setSelectedType] = useState<WorkoutType>('lari');
@@ -54,19 +60,53 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
   const watchIdRef = useRef<number | null>(null);
   const lastGeocodePosRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
   const isPausedRef = useRef(false);
+  const selectedTypeRef = useRef<WorkoutType>(selectedType);
+  const justResumedFromPauseRef = useRef(false);
+
+  // Wall-clock refs so elapsed timer never drifts when screen locks or tab sleeps
+  const accumulatedMsRef = useRef(0);
+  const activeStartMsRef = useRef<number | null>(null);
 
   useEffect(() => {
     isPausedRef.current = isPaused;
   }, [isPaused]);
 
-  // Global elapsed timer so switching tabs never drops an active workout
+  useEffect(() => {
+    selectedTypeRef.current = selectedType;
+  }, [selectedType]);
+
+  const computeCurrentElapsedSeconds = useCallback(() => {
+    const runningMs =
+      activeStartMsRef.current !== null ? Math.max(0, Date.now() - activeStartMsRef.current) : 0;
+    return Math.floor((accumulatedMsRef.current + runningMs) / 1000);
+  }, []);
+
+  // Global drift-free elapsed timer (survives tab switches and mobile screen sleep)
   useEffect(() => {
     if (!isTracking || isPaused) return;
-    const timer = window.setInterval(() => {
-      setElapsedSeconds((s) => s + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isTracking, isPaused]);
+
+    if (activeStartMsRef.current === null) {
+      activeStartMsRef.current = Date.now();
+    }
+
+    const syncElapsed = () => {
+      setElapsedSeconds(computeCurrentElapsedSeconds());
+    };
+
+    syncElapsed();
+    const timer = window.setInterval(syncElapsed, 500);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncElapsed();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isTracking, isPaused, computeCurrentElapsedSeconds]);
 
   const stopGpsWatch = useCallback(() => {
     if (watchIdRef.current !== null && 'geolocation' in navigator) {
@@ -125,6 +165,10 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
   }, [fetchStreetForCoords, onToast]);
 
   const startTracking = useCallback(() => {
+    accumulatedMsRef.current = 0;
+    activeStartMsRef.current = Date.now();
+    justResumedFromPauseRef.current = false;
+
     setElapsedSeconds(0);
     setDistanceKm(0);
     setIndoorSets(0);
@@ -163,15 +207,24 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
 
         setRoutePoints((prev) => {
           if (prev.length === 0) {
+            justResumedFromPauseRef.current = false;
             lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: Date.now() };
             void fetchStreetForCoords(nextPt.lat, nextPt.lng, true);
             return [nextPt];
           }
-          const last = prev[prev.length - 1];
-          const segKm = haversineDistanceKm(last, nextPt);
-          if (segKm < 0.004 || segKm > 0.25) return prev;
 
-          setDistanceKm((d) => d + segKm);
+          // After resuming from Pause, anchor at the new GPS fix without adding straight-line gap distance
+          if (justResumedFromPauseRef.current) {
+            justResumedFromPauseRef.current = false;
+            lastGeocodePosRef.current = { lat: nextPt.lat, lng: nextPt.lng, at: Date.now() };
+            return [...prev, nextPt];
+          }
+
+          const last = prev[prev.length - 1];
+          const evaluation = evaluateGpsSegment(last, nextPt, selectedTypeRef.current);
+          if (!evaluation.accepted) return prev;
+
+          setDistanceKm((d) => d + evaluation.distanceKm);
 
           const lastGeo = lastGeocodePosRef.current;
           const now = Date.now();
@@ -196,18 +249,44 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
   }, [selectedType, stopGpsWatch, fetchStreetForCoords]);
 
   const togglePause = useCallback(() => {
-    setIsPaused((p) => !p);
+    setIsPaused((prevPaused) => {
+      if (!prevPaused) {
+        // Transitioning Running -> Paused: lock in elapsed milliseconds
+        if (activeStartMsRef.current !== null) {
+          accumulatedMsRef.current += Math.max(0, Date.now() - activeStartMsRef.current);
+          activeStartMsRef.current = null;
+        }
+        setElapsedSeconds(Math.floor(accumulatedMsRef.current / 1000));
+        return true;
+      } else {
+        // Transitioning Paused -> Running: restart clock & skip phantom jump distance
+        activeStartMsRef.current = Date.now();
+        justResumedFromPauseRef.current = true;
+        return false;
+      }
+    });
   }, []);
 
   const stopForSave = useCallback(() => {
+    if (activeStartMsRef.current !== null) {
+      accumulatedMsRef.current += Math.max(0, Date.now() - activeStartMsRef.current);
+      activeStartMsRef.current = null;
+    }
+    const finalElapsedSeconds = Math.max(
+      elapsedSeconds,
+      Math.floor(accumulatedMsRef.current / 1000)
+    );
+
     stopGpsWatch();
     setIsTracking(false);
     setIsPaused(false);
+    setElapsedSeconds(finalElapsedSeconds);
+
     return {
       type: selectedType,
-      elapsedSeconds,
+      elapsedSeconds: finalElapsedSeconds,
       distanceKm,
-      routePoints,
+      routePoints: simplifyRoutePoints(routePoints, MAX_STORED_ROUTE_POINTS),
       sessionStreets,
       currentStreet,
       indoorSets,
@@ -225,6 +304,9 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
 
   const discardSession = useCallback(() => {
     stopGpsWatch();
+    accumulatedMsRef.current = 0;
+    activeStartMsRef.current = null;
+    justResumedFromPauseRef.current = false;
     setIsTracking(false);
     setIsPaused(false);
     setElapsedSeconds(0);
@@ -237,6 +319,9 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
   }, [stopGpsWatch, onToast]);
 
   const resetAfterSave = useCallback(() => {
+    accumulatedMsRef.current = 0;
+    activeStartMsRef.current = null;
+    justResumedFromPauseRef.current = false;
     setElapsedSeconds(0);
     setDistanceKm(0);
     setIndoorSets(0);
@@ -277,3 +362,4 @@ export function useWorkoutTracker(onToast: (msg: string) => void): WorkoutTracke
     requestSingleLocation,
   };
 }
+

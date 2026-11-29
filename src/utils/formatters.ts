@@ -50,7 +50,7 @@ export function formatDateShort(dateISO: string): string {
 
 export function getWeekStripDates(anchorISO?: string): { iso: string; dayShort: string; dayNum: number; isToday: boolean }[] {
   const today = new Date();
-  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const todayStr = toLocalISODate(today);
   let base = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   if (anchorISO) {
     const [y, m, d] = anchorISO.split('-').map(Number);
@@ -62,7 +62,7 @@ export function getWeekStripDates(anchorISO?: string): { iso: string; dayShort: 
   for (let i = -2; i <= 4; i++) {
     const dt = new Date(base);
     dt.setDate(base.getDate() + i);
-    const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    const iso = toLocalISODate(dt);
     result.push({
       iso,
       dayShort: DAYS_SHORT[dt.getDay()],
@@ -106,6 +106,9 @@ export function playSoftChime(): void {
       osc.start(start);
       osc.stop(start + 0.6);
     });
+    window.setTimeout(() => {
+      void ctx.close().catch(() => undefined);
+    }, 1200);
   } catch {
     // Ignore audio context restriction errors
   }

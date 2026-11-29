@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Download, WifiOff, X, Share } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import { useModalKey } from '../hooks/useModalKey';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
@@ -14,6 +15,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  useModalKey(showIOSGuide, () => setShowIOSGuide(false));
 
   if (isInstalled) return null;
 
@@ -55,8 +58,16 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         </button>
 
         {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 backdrop-blur-sm p-4">
-            <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#1B221F] p-6 shadow-xl border border-[#E6E0D4] dark:border-white/10">
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 backdrop-blur-xs p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Panduan pemasangan CatatKu di iOS"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowIOSGuide(false);
+            }}
+          >
+            <div className="w-full max-w-sm rounded-3xl bg-[#FAF8F4] dark:bg-[#1B221F] p-6 shadow-xl border border-[#2A261F]/10 dark:border-white/10">
               <div className="flex items-center justify-between gap-4">
                 <h3 className="text-lg font-semibold text-[#232824] dark:text-[#ECEFE9]">
                   Pasang CatatKu di iPhone / iPad

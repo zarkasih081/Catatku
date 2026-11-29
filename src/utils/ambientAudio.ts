@@ -22,6 +22,7 @@ class AmbientAudioEngine {
   private lfoGain: GainNode | null = null;
   private currentTrack: AmbientTrackId = 'off';
   private volume = 0.25;
+  private stopTimerId: number | null = null;
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
@@ -112,16 +113,25 @@ class AmbientAudioEngine {
 
   public setTrack(track: AmbientTrackId, volume: number) {
     this.volume = Math.max(0, Math.min(1, volume));
+    if (this.stopTimerId !== null) {
+      window.clearTimeout(this.stopTimerId);
+      this.stopTimerId = null;
+    }
+
     if (track === 'off') {
       this.currentTrack = 'off';
       if (this.ctx && this.masterGain) {
         this.masterGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.15);
       }
-      window.setTimeout(() => {
+      this.stopTimerId = window.setTimeout(() => {
+        this.stopTimerId = null;
         if (this.currentTrack === 'off') {
           this.stopCurrentNodes();
+          if (this.ctx && this.ctx.state === 'running') {
+            void this.ctx.suspend().catch(() => undefined);
+          }
         }
-      }, 300);
+      }, 320);
       return;
     }
 

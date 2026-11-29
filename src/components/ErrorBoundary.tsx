@@ -1,4 +1,5 @@
 import React from 'react';
+import { toLocalISODate } from '../utils/formatters';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -76,7 +77,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      const today = new Date().toISOString().slice(0, 10);
+      const today = toLocalISODate();
       a.href = url;
       a.download = `catatku-cadangan-darurat-${today}.json`;
       a.click();

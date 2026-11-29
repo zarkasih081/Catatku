@@ -19,9 +19,20 @@ import {
 } from 'lucide-react';
 import type { NoteCategory, ScheduleEvent, Task } from '../types';
 import { getTodayISO } from '../data/seedData';
-import { formatDateLong, getWeekStripDates } from '../utils/formatters';
+import { formatDateLong, getWeekStripDates, toLocalISODate } from '../utils/formatters';
 import { CATEGORY_STYLES } from '../utils/categoryTheme';
+import {
+  eventOccursOnDate,
+  findConflictingEvent,
+  formatDurationMinutes,
+  getDayOfWeekFromISO,
+  getMonthGridCells,
+  isEventCompletedOnDate,
+  parseTimeToMinutes,
+} from '../utils/scheduleUtils';
 import { useModalKey } from '../hooks/useModalKey';
+
+export { eventOccursOnDate, getDayOfWeekFromISO, isEventCompletedOnDate };
 
 interface ScheduleViewProps {
   events: ScheduleEvent[];
@@ -66,74 +77,7 @@ const REMINDER_OPTIONS = [
   { value: 30, label: '30 menit sebelumnya' },
 ];
 
-export function getDayOfWeekFromISO(dateISO: string): number {
-  const [y, m, d] = dateISO.split('-').map(Number);
-  return new Date(y, (m || 1) - 1, d || 1).getDay();
-}
 
-export function eventOccursOnDate(evt: ScheduleEvent, dateISO: string): boolean {
-  if (evt.repeatDays && evt.repeatDays.length > 0) {
-    if (dateISO < evt.date) return false;
-    return evt.repeatDays.includes(getDayOfWeekFromISO(dateISO));
-  }
-  return evt.date === dateISO;
-}
-
-export function isEventCompletedOnDate(evt: ScheduleEvent, dateISO: string): boolean {
-  if (evt.repeatDays && evt.repeatDays.length > 0) {
-    return (evt.completedDates || []).includes(dateISO);
-  }
-  return evt.completed;
-}
-
-function parseTimeToMinutes(hhmm: string): number {
-  const [h, m] = hhmm.split(':').map(Number);
-  if (Number.isNaN(h) || Number.isNaN(m)) return 0;
-  return h * 60 + m;
-}
-
-function formatDurationMinutes(startTime: string, endTime: string): string {
-  const diff = parseTimeToMinutes(endTime) - parseTimeToMinutes(startTime);
-  if (diff <= 0) return '';
-  const hours = Math.floor(diff / 60);
-  const mins = diff % 60;
-  if (hours > 0 && mins > 0) return `${hours}j ${mins}m`;
-  if (hours > 0) return `${hours} jam`;
-  return `${mins} mnt`;
-}
-
-function toISODate(dt: Date): string {
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
-    dt.getDate()
-  ).padStart(2, '0')}`;
-}
-
-function getMonthGridCells(year: number, monthIndex: number, todayISO: string) {
-  const firstDay = new Date(year, monthIndex, 1);
-  // Monday = 0 ... Sunday = 6
-  const startOffset = (firstDay.getDay() + 6) % 7;
-  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
-  const totalCells = Math.ceil((startOffset + daysInMonth) / 7) * 7;
-
-  const cells: {
-    iso: string;
-    dayNum: number;
-    inCurrentMonth: boolean;
-    isToday: boolean;
-  }[] = [];
-
-  for (let i = 0; i < totalCells; i++) {
-    const dt = new Date(year, monthIndex, 1 - startOffset + i);
-    const iso = toISODate(dt);
-    cells.push({
-      iso,
-      dayNum: dt.getDate(),
-      inCurrentMonth: dt.getMonth() === monthIndex,
-      isToday: iso === todayISO,
-    });
-  }
-  return cells;
-}
 
 export const ScheduleView: React.FC<ScheduleViewProps> = ({
   events,
@@ -231,19 +175,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   }, [dayEvents, selectedDate, today, nowMinutes]);
 
   const conflictingEvent = useMemo(() => {
-    if (!showSheet || endTime <= startTime) return null;
-    const targetDate = date || selectedDate;
-    const newStart = parseTimeToMinutes(startTime);
-    const newEnd = parseTimeToMinutes(endTime);
-    return (
-      events.find((e) => {
-        if (e.id === editingId) return false;
-        if (!eventOccursOnDate(e, targetDate)) return false;
-        const s = parseTimeToMinutes(e.startTime);
-        const en = parseTimeToMinutes(e.endTime);
-        return newStart < en && newEnd > s;
-      }) || null
-    );
+    if (!showSheet) return null;
+    return findConflictingEvent(events, date || selectedDate, startTime, endTime, editingId);
   }, [showSheet, events, editingId, date, selectedDate, startTime, endTime]);
 
   const dayTasks = useMemo(
@@ -255,12 +188,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     const [y, m, d] = anchorDate.split('-').map(Number);
     if (viewMode === 'bulanan') {
       const nextDt = new Date(y, m - 1 + direction, 1);
-      const nextIso = toISODate(nextDt);
+      const nextIso = toLocalISODate(nextDt);
       setAnchorDate(nextIso);
       setSelectedDate(nextIso);
     } else {
       const nextDt = new Date(y, m - 1, d + direction * 7);
-      const nextIso = toISODate(nextDt);
+      const nextIso = toLocalISODate(nextDt);
       setAnchorDate(nextIso);
       setSelectedDate(nextIso);
     }

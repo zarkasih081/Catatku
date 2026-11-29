@@ -1,16 +1,32 @@
 import type { Flashcard, NoteSummary, QuizQuestion } from '../types';
 
-async function postJson<T>(url: string, body: Record<string, unknown>): Promise<T> {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || `Terjadi kendala pada server (${response.status}).`);
+async function postJson<T>(
+  url: string,
+  body: Record<string, unknown>,
+  timeoutMs = 45000
+): Promise<T> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || `Terjadi kendala pada server (${response.status}).`);
+    }
+    return data as T;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Permintaan AI melebihi batas waktu. Periksa koneksi lalu coba lagi.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timeoutId);
   }
-  return data as T;
 }
 
 export function requestNoteSummary(title: string, content: string): Promise<NoteSummary> {

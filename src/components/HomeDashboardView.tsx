@@ -31,7 +31,7 @@ import {
   formatRelativeTime,
   toLocalISODate,
 } from '../utils/formatters';
-import { eventOccursOnDate, isEventCompletedOnDate } from './ScheduleView';
+import { eventOccursOnDate, isEventCompletedOnDate } from '../utils/scheduleUtils';
 import { CATEGORY_STYLES } from '../utils/categoryTheme';
 
 interface HomeDashboardViewProps {

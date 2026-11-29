@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Home,
@@ -41,25 +41,56 @@ import {
 } from './data/seedData';
 import { useLocalStorageState } from './hooks/useLocalStore';
 import { useWorkoutTracker } from './hooks/useWorkoutTracker';
+import { usePomodoroTimer } from './hooks/usePomodoroTimer';
 import { useModalKey } from './hooks/useModalKey';
 import { formatTimerSeconds, playSoftChime, toLocalISODate } from './utils/formatters';
+import { eventOccursOnDate, isEventCompletedOnDate } from './utils/scheduleUtils';
 import { HomeDashboardView } from './components/HomeDashboardView';
-import { NotesView } from './components/NotesView';
-import { TasksView } from './components/TasksView';
-import {
-  ScheduleView,
-  eventOccursOnDate,
-  isEventCompletedOnDate,
-} from './components/ScheduleView';
-import { PomodoroView } from './components/PomodoroView';
-import { SportsView } from './components/SportsView';
-import { VoiceCaptureModal } from './components/VoiceCaptureModal';
-import { PhotoScanModal } from './components/PhotoScanModal';
-import { SettingsModal } from './components/SettingsModal';
-import { QuickSearchModal } from './components/QuickSearchModal';
+import { MobileQuickCreateSheet } from './components/MobileQuickCreateSheet';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { validateBackupPayload } from './utils/backupValidation';
 import { formatDurationClock, formatPace } from './utils/geo';
+
+const NotesView = lazy(() =>
+  import('./components/NotesView').then((m) => ({ default: m.NotesView }))
+);
+const TasksView = lazy(() =>
+  import('./components/TasksView').then((m) => ({ default: m.TasksView }))
+);
+const ScheduleView = lazy(() =>
+  import('./components/ScheduleView').then((m) => ({ default: m.ScheduleView }))
+);
+const PomodoroView = lazy(() =>
+  import('./components/PomodoroView').then((m) => ({ default: m.PomodoroView }))
+);
+const SportsView = lazy(() =>
+  import('./components/SportsView').then((m) => ({ default: m.SportsView }))
+);
+const VoiceCaptureModal = lazy(() =>
+  import('./components/VoiceCaptureModal').then((m) => ({ default: m.VoiceCaptureModal }))
+);
+const PhotoScanModal = lazy(() =>
+  import('./components/PhotoScanModal').then((m) => ({ default: m.PhotoScanModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const QuickSearchModal = lazy(() =>
+  import('./components/QuickSearchModal').then((m) => ({ default: m.QuickSearchModal }))
+);
+
+const MAX_BACKUP_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+function TabLoadingFallback() {
+  return (
+    <div className="min-h-[40vh] flex items-center justify-center">
+      <div className="inline-flex items-center gap-2.5 rounded-2xl bg-[#F1EDE4] dark:bg-[#191F1C] px-4 py-2.5 text-xs font-medium text-[#666E67] dark:text-[#99A39B]">
+        <span className="h-2 w-2 rounded-full bg-[#356857] dark:bg-[#88CBB1] animate-pulse" />
+        <span>Memuat tampilan...</span>
+      </div>
+    </div>
+  );
+}
 
 const NAV_ITEMS: {
   id: TabId;
@@ -128,15 +159,23 @@ export default function App() {
   } | null>(null);
   const [firedReminderKeys, setFiredReminderKeys] = useState<string[]>([]);
 
-  // Global Pomodoro timer state
-  const [pomMode, setPomMode] = useState<'focus' | 'break'>('focus');
-  const [pomSecondsLeft, setPomSecondsLeft] = useState(() => settings.focusMinutes * 60);
-  const [pomRunning, setPomRunning] = useState(false);
-  const [pomLabel, setPomLabel] = useState('Belajar Mandiri');
-
   const showToast = useCallback((message: string, onUndo?: () => void) => {
     setToast({ message, onUndo });
   }, []);
+
+  const handlePomodoroSessionCompleted = useCallback(
+    (newSession: PomodoroSession) => {
+      setSessions((curr) => [newSession, ...curr]);
+    },
+    [setSessions]
+  );
+
+  // Global drift-free Pomodoro timer (survives tab switches and background sleep)
+  const pomodoro = usePomodoroTimer({
+    settings,
+    onSessionCompleted: handlePomodoroSessionCompleted,
+    onToast: showToast,
+  });
 
   // Global persistent GPS & indoor workout tracker (survives tab switches)
   const workoutTracker = useWorkoutTracker(showToast);
@@ -181,20 +220,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleGlobalKey);
   }, []);
 
-  // Sync browser tab title while Pomodoro timer is running
+  // Listen for localStorage quota / write errors
   useEffect(() => {
-    const defaultTitle = 'CatatKu — Catatan & Jadwal Belajar';
-    if (pomRunning) {
-      document.title = `${formatTimerSeconds(pomSecondsLeft)} · ${
-        pomMode === 'focus' ? 'Fokus' : 'Istirahat'
-      } · CatatKu`;
-    } else {
-      document.title = defaultTitle;
-    }
-    return () => {
-      document.title = defaultTitle;
+    const onStorageError = () => {
+      showToast(
+        'Penyimpanan browser hampir penuh. Unduh cadangan data di Pengaturan untuk mengamankan data Anda.'
+      );
     };
-  }, [pomRunning, pomSecondsLeft, pomMode]);
+    window.addEventListener('catatku-storage-error', onStorageError);
+    return () => window.removeEventListener('catatku-storage-error', onStorageError);
+  }, [showToast]);
 
   // Listen for Google Maps Platform Demo Key quota exhaustion events
   useEffect(() => {
@@ -216,48 +251,6 @@ export default function App() {
       metaTheme.setAttribute('content', settings.theme === 'dark' ? '#141816' : '#FAF8F4');
     }
   }, [settings.theme]);
-
-  // Global Pomodoro interval
-  useEffect(() => {
-    if (!pomRunning) return;
-    const interval = window.setInterval(() => {
-      setPomSecondsLeft((prev) => {
-        if (prev <= 1) {
-          if (!settings.autoStartNextPhase) {
-            setPomRunning(false);
-          }
-          if (settings.soundEnabled) playSoftChime();
-          if (pomMode === 'focus') {
-            const newSession: PomodoroSession = {
-              id: `pom-${Date.now()}`,
-              label: pomLabel || 'Sesi Fokus',
-              durationMinutes: settings.focusMinutes,
-              completedAt: new Date().toISOString(),
-            };
-            setSessions((curr) => [newSession, ...curr]);
-            setPomMode('break');
-            showToast(`Sesi fokus ${settings.focusMinutes} menit selesai! Waktunya istirahat.`);
-            return settings.breakMinutes * 60;
-          } else {
-            setPomMode('focus');
-            showToast('Waktu istirahat selesai. Siap lanjut sesi fokus berikutnya!');
-            return settings.focusMinutes * 60;
-          }
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [
-    pomRunning,
-    pomMode,
-    pomLabel,
-    settings.focusMinutes,
-    settings.breakMinutes,
-    settings.soundEnabled,
-    settings.autoStartNextPhase,
-    setSessions,
-  ]);
 
   // Automatic Schedule Reminder Checker (checks every 30 seconds)
   useEffect(() => {
@@ -524,10 +517,7 @@ export default function App() {
 
   // Start Pomodoro linked to a note/task/event
   const handleStartLinkedFocus = (label: string) => {
-    setPomLabel(label);
-    setPomMode('focus');
-    setPomSecondsLeft(settings.focusMinutes * 60);
-    setPomRunning(true);
+    pomodoro.startLinkedFocus(label);
     setActiveTab('fokus');
     showToast(`Timer fokus dimulai: ${label}`);
   };
@@ -556,6 +546,10 @@ export default function App() {
 
   const handleImportBackup = async (file: File) => {
     try {
+      if (file.size > MAX_BACKUP_FILE_BYTES) {
+        showToast('Ukuran berkas cadangan terlalu besar (maksimal 10 MB).');
+        return;
+      }
       const raw = await file.text();
       const parsed: unknown = JSON.parse(raw);
       const result = validateBackupPayload(parsed);
@@ -565,11 +559,11 @@ export default function App() {
         return;
       }
 
-      if (result.notes) setNotes(result.notes);
-      if (result.tasks) setTasks(result.tasks);
-      if (result.schedule) setSchedule(result.schedule);
-      if (result.sessions) setSessions(result.sessions);
-      if (result.workouts) setWorkouts(result.workouts);
+      if (result.notes !== undefined) setNotes(result.notes);
+      if (result.tasks !== undefined) setTasks(result.tasks);
+      if (result.schedule !== undefined) setSchedule(result.schedule);
+      if (result.sessions !== undefined) setSessions(result.sessions);
+      if (result.workouts !== undefined) setWorkouts(result.workouts);
       if (result.settingsPatch) {
         setSettings((curr) => ({ ...DEFAULT_SETTINGS, ...curr, ...result.settingsPatch }));
       }
@@ -587,8 +581,6 @@ export default function App() {
     }
   };
 
-  const pomTotalSeconds =
-    (pomMode === 'focus' ? settings.focusMinutes : settings.breakMinutes) * 60;
   const activeTabLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label || 'Beranda';
 
   return (
@@ -712,9 +704,9 @@ export default function App() {
                       {todayStats.pendingTasks}
                     </span>
                   )}
-                  {item.id === 'fokus' && pomRunning && (
+                  {item.id === 'fokus' && pomodoro.isRunning && (
                     <span className="ml-auto font-mono text-xs font-semibold tabular-nums text-[#356857] dark:text-[#88CBB1]">
-                      {formatTimerSeconds(pomSecondsLeft)}
+                      {formatTimerSeconds(pomodoro.secondsLeft)}
                     </span>
                   )}
                   {item.id === 'olahraga' && workoutTracker.isTracking && (
@@ -871,7 +863,7 @@ export default function App() {
         )}
 
         {/* Active Global Mini Pomodoro Bar (only when running & viewing another tab) */}
-        {pomRunning && activeTab !== 'fokus' && (
+        {pomodoro.isRunning && activeTab !== 'fokus' && (
           <div className="px-4 lg:px-8 pt-3">
             <div className="max-w-6xl mx-auto rounded-2xl bg-[#DFECE6] dark:bg-[#1E3E33] text-[#163B2F] dark:text-[#DCEFE6] px-4 py-2 flex items-center justify-between gap-3">
               <button
@@ -881,19 +873,19 @@ export default function App() {
               >
                 <Timer className="w-4 h-4 shrink-0" />
                 <span className="font-mono text-sm font-bold tabular-nums">
-                  {formatTimerSeconds(pomSecondsLeft)}
+                  {formatTimerSeconds(pomodoro.secondsLeft)}
                 </span>
                 <span className="text-xs font-medium truncate opacity-90">
-                  {pomMode === 'focus' ? pomLabel : 'Sedang Istirahat'}
+                  {pomodoro.mode === 'focus' ? pomodoro.label : 'Sedang Istirahat'}
                 </span>
               </button>
               <button
                 type="button"
-                onClick={() => setPomRunning((r) => !r)}
+                onClick={pomodoro.toggleRun}
                 className="min-h-[34px] px-3 rounded-xl bg-white/85 dark:bg-[#142B23] text-[#163B2F] dark:text-[#DCEFE6] text-xs font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
-                {pomRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                <span>{pomRunning ? 'Jeda' : 'Lanjut'}</span>
+                {pomodoro.isRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>{pomodoro.isRunning ? 'Jeda' : 'Lanjut'}</span>
               </button>
             </div>
           </div>
@@ -955,8 +947,8 @@ export default function App() {
                   workouts={workouts}
                   dailyFocusGoalMinutes={settings.dailyFocusGoalMinutes ?? 90}
                   weeklyDistanceGoalKm={settings.weeklyDistanceGoalKm ?? 15}
-                  pomRunning={pomRunning}
-                  pomFormattedTime={formatTimerSeconds(pomSecondsLeft)}
+                  pomRunning={pomodoro.isRunning}
+                  pomFormattedTime={formatTimerSeconds(pomodoro.secondsLeft)}
                   onSwitchTab={setActiveTab}
                   onSelectNote={(noteId) => {
                     setSelectedNoteId(noteId);
@@ -975,177 +967,166 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'catatan' && (
-                <div className="h-[calc(100dvh-138px)] lg:h-[calc(100dvh-56px)]">
-                  <NotesView
+              <Suspense fallback={<TabLoadingFallback />}>
+                {activeTab === 'catatan' && (
+                  <div className="h-[calc(100dvh-138px)] lg:h-[calc(100dvh-56px)]">
+                    <NotesView
+                      notes={notes}
+                      selectedNoteId={selectedNoteId}
+                      onSelectNote={setSelectedNoteId}
+                      onCreateNote={() => handleCreateNote()}
+                      onUpdateNote={handleUpdateNote}
+                      onDeleteNote={handleDeleteNote}
+                      onOpenVoice={() => setVoiceModalOpen(true)}
+                      onOpenScan={() => setScanModalOpen(true)}
+                      onStartFocus={(label) => handleStartLinkedFocus(label)}
+                      onPromoteChecklistToTask={handlePromoteChecklistToTask}
+                      onSwitchTab={setActiveTab}
+                      todayStats={todayStats}
+                      onToast={showToast}
+                    />
+                  </div>
+                )}
+
+                {activeTab === 'tugas' && (
+                  <TasksView
+                    tasks={tasks}
                     notes={notes}
-                    selectedNoteId={selectedNoteId}
-                    onSelectNote={setSelectedNoteId}
-                    onCreateNote={() => handleCreateNote()}
-                    onUpdateNote={handleUpdateNote}
-                    onDeleteNote={handleDeleteNote}
-                    onOpenVoice={() => setVoiceModalOpen(true)}
-                    onOpenScan={() => setScanModalOpen(true)}
+                    highlightedTaskId={highlightedTaskId}
+                    onClearHighlight={() => setHighlightedTaskId(null)}
+                    onAddTask={(task) => {
+                      setTasks((prev) => [task, ...prev]);
+                      showToast('Tugas harian baru ditambahkan.');
+                    }}
+                    onUpdateTask={(updated) => {
+                      setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+                    }}
+                    onDeleteTask={(id) => {
+                      const removed = tasks.find((t) => t.id === id);
+                      setTasks((prev) => prev.filter((t) => t.id !== id));
+                      if (removed) {
+                        showToast('Tugas dihapus.', () => {
+                          setTasks((prev) =>
+                            prev.some((t) => t.id === removed.id) ? prev : [removed, ...prev]
+                          );
+                        });
+                      } else {
+                        showToast('Tugas dihapus.');
+                      }
+                    }}
                     onStartFocus={(label) => handleStartLinkedFocus(label)}
-                    onPromoteChecklistToTask={handlePromoteChecklistToTask}
-                    onSwitchTab={setActiveTab}
-                    todayStats={todayStats}
+                    onOpenLinkedNote={(noteId) => {
+                      setSelectedNoteId(noteId);
+                      setActiveTab('catatan');
+                    }}
+                    onScheduleTask={handleScheduleTask}
+                  />
+                )}
+
+                {activeTab === 'jadwal' && (
+                  <ScheduleView
+                    events={schedule}
+                    tasks={tasks}
+                    notificationsEnabled={settings.notificationsEnabled !== false}
+                    initialSelectedDate={initialScheduleDate}
+                    onClearInitialDate={() => setInitialScheduleDate(null)}
+                    onToggleNotifications={handleToggleNotifications}
+                    onSaveEvent={(evt) => {
+                      setSchedule((prev) => {
+                        const exists = prev.some((e) => e.id === evt.id);
+                        return exists
+                          ? prev.map((e) => (e.id === evt.id ? evt : e))
+                          : [...prev, evt];
+                      });
+                      showToast('Jadwal berhasil disimpan.');
+                    }}
+                    onDeleteEvent={(id) => {
+                      const removed = schedule.find((e) => e.id === id);
+                      setSchedule((prev) => prev.filter((e) => e.id !== id));
+                      if (removed) {
+                        showToast('Agenda jadwal dihapus.', () => {
+                          setSchedule((prev) =>
+                            prev.some((e) => e.id === removed.id) ? prev : [...prev, removed]
+                          );
+                        });
+                      } else {
+                        showToast('Agenda jadwal dihapus.');
+                      }
+                    }}
+                    onToggleTask={(task) => {
+                      setTasks((prev) =>
+                        prev.map((t) => (t.id === task.id ? { ...t, completed: !t.completed } : t))
+                      );
+                    }}
+                    onStartFocus={(label) => handleStartLinkedFocus(label)}
+                  />
+                )}
+
+                {activeTab === 'fokus' && (
+                  <PomodoroView
+                    mode={pomodoro.mode}
+                    secondsLeft={pomodoro.secondsLeft}
+                    totalSeconds={pomodoro.totalSeconds}
+                    isRunning={pomodoro.isRunning}
+                    focusLabel={pomodoro.label}
+                    settings={settings}
+                    sessions={sessions}
+                    tasks={tasks}
+                    notes={notes}
+                    onToggleRun={pomodoro.toggleRun}
+                    onReset={pomodoro.reset}
+                    onSwitchMode={pomodoro.switchMode}
+                    onChangeLabel={pomodoro.setLabel}
+                    onApplyPreset={(focusMin, breakMin) => {
+                      setSettings((s) => ({ ...s, focusMinutes: focusMin, breakMinutes: breakMin }));
+                      pomodoro.applyPreset(focusMin, breakMin);
+                    }}
+                    onToggleSound={() =>
+                      setSettings((s) => ({ ...s, soundEnabled: !s.soundEnabled }))
+                    }
+                    onToggleAutoStart={() =>
+                      setSettings((s) => ({ ...s, autoStartNextPhase: !s.autoStartNextPhase }))
+                    }
+                  />
+                )}
+
+                {activeTab === 'olahraga' && (
+                  <SportsView
+                    workouts={workouts}
+                    weeklyGoalKm={settings.weeklyDistanceGoalKm ?? 15}
+                    tracker={workoutTracker}
+                    darkMode={settings.theme === 'dark'}
+                    initialViewingWorkoutId={initialWorkoutId}
+                    onClearInitialViewingWorkout={() => setInitialWorkoutId(null)}
+                    onUpdateWeeklyGoalKm={(goalKm) =>
+                      setSettings((s) => ({ ...s, weeklyDistanceGoalKm: goalKm }))
+                    }
+                    onAddWorkout={(workout) => {
+                      setWorkouts((prev) => [workout, ...prev]);
+                      showToast('Catatan olahraga berhasil disimpan.');
+                    }}
+                    onDeleteWorkout={(id) => {
+                      const removed = workouts.find((w) => w.id === id);
+                      setWorkouts((prev) => prev.filter((w) => w.id !== id));
+                      if (removed) {
+                        showToast('Catatan olahraga dihapus.', () => {
+                          setWorkouts((prev) =>
+                            prev.some((w) => w.id === removed.id) ? prev : [removed, ...prev]
+                          );
+                        });
+                      } else {
+                        showToast('Catatan olahraga dihapus.');
+                      }
+                    }}
+                    onScheduleWorkout={(evt) => {
+                      setSchedule((prev) => [...prev, evt]);
+                      showToast('Jadwal olahraga berikutnya ditambahkan ke tab Jadwal.');
+                    }}
+                    onSaveWorkoutToNote={handleSaveWorkoutToNote}
                     onToast={showToast}
                   />
-                </div>
-              )}
-
-              {activeTab === 'tugas' && (
-                <TasksView
-                  tasks={tasks}
-                  notes={notes}
-                  highlightedTaskId={highlightedTaskId}
-                  onClearHighlight={() => setHighlightedTaskId(null)}
-                  onAddTask={(task) => {
-                    setTasks((prev) => [task, ...prev]);
-                    showToast('Tugas harian baru ditambahkan.');
-                  }}
-                  onUpdateTask={(updated) => {
-                    setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
-                  }}
-                  onDeleteTask={(id) => {
-                    const removed = tasks.find((t) => t.id === id);
-                    setTasks((prev) => prev.filter((t) => t.id !== id));
-                    if (removed) {
-                      showToast('Tugas dihapus.', () => {
-                        setTasks((prev) =>
-                          prev.some((t) => t.id === removed.id) ? prev : [removed, ...prev]
-                        );
-                      });
-                    } else {
-                      showToast('Tugas dihapus.');
-                    }
-                  }}
-                  onStartFocus={(label) => handleStartLinkedFocus(label)}
-                  onOpenLinkedNote={(noteId) => {
-                    setSelectedNoteId(noteId);
-                    setActiveTab('catatan');
-                  }}
-                  onScheduleTask={handleScheduleTask}
-                />
-              )}
-
-              {activeTab === 'jadwal' && (
-                <ScheduleView
-                  events={schedule}
-                  tasks={tasks}
-                  notificationsEnabled={settings.notificationsEnabled !== false}
-                  initialSelectedDate={initialScheduleDate}
-                  onClearInitialDate={() => setInitialScheduleDate(null)}
-                  onToggleNotifications={handleToggleNotifications}
-                  onSaveEvent={(evt) => {
-                    setSchedule((prev) => {
-                      const exists = prev.some((e) => e.id === evt.id);
-                      return exists
-                        ? prev.map((e) => (e.id === evt.id ? evt : e))
-                        : [...prev, evt];
-                    });
-                    showToast('Jadwal berhasil disimpan.');
-                  }}
-                  onDeleteEvent={(id) => {
-                    const removed = schedule.find((e) => e.id === id);
-                    setSchedule((prev) => prev.filter((e) => e.id !== id));
-                    if (removed) {
-                      showToast('Agenda jadwal dihapus.', () => {
-                        setSchedule((prev) =>
-                          prev.some((e) => e.id === removed.id) ? prev : [...prev, removed]
-                        );
-                      });
-                    } else {
-                      showToast('Agenda jadwal dihapus.');
-                    }
-                  }}
-                  onToggleTask={(task) => {
-                    setTasks((prev) =>
-                      prev.map((t) => (t.id === task.id ? { ...t, completed: !t.completed } : t))
-                    );
-                  }}
-                  onStartFocus={(label) => handleStartLinkedFocus(label)}
-                />
-              )}
-
-              {activeTab === 'fokus' && (
-                <PomodoroView
-                  mode={pomMode}
-                  secondsLeft={pomSecondsLeft}
-                  totalSeconds={pomTotalSeconds}
-                  isRunning={pomRunning}
-                  focusLabel={pomLabel}
-                  settings={settings}
-                  sessions={sessions}
-                  tasks={tasks}
-                  notes={notes}
-                  onToggleRun={() => setPomRunning((r) => !r)}
-                  onReset={() => {
-                    setPomRunning(false);
-                    setPomSecondsLeft(
-                      (pomMode === 'focus' ? settings.focusMinutes : settings.breakMinutes) * 60
-                    );
-                  }}
-                  onSwitchMode={(nextMode) => {
-                    setPomRunning(false);
-                    setPomMode(nextMode);
-                    setPomSecondsLeft(
-                      (nextMode === 'focus' ? settings.focusMinutes : settings.breakMinutes) * 60
-                    );
-                  }}
-                  onChangeLabel={setPomLabel}
-                  onApplyPreset={(focusMin, breakMin) => {
-                    setSettings((s) => ({ ...s, focusMinutes: focusMin, breakMinutes: breakMin }));
-                    setPomRunning(false);
-                    setPomMode('focus');
-                    setPomSecondsLeft(focusMin * 60);
-                  }}
-                  onToggleSound={() =>
-                    setSettings((s) => ({ ...s, soundEnabled: !s.soundEnabled }))
-                  }
-                  onToggleAutoStart={() =>
-                    setSettings((s) => ({ ...s, autoStartNextPhase: !s.autoStartNextPhase }))
-                  }
-                />
-              )}
-
-              {activeTab === 'olahraga' && (
-                <SportsView
-                  workouts={workouts}
-                  weeklyGoalKm={settings.weeklyDistanceGoalKm ?? 15}
-                  tracker={workoutTracker}
-                  darkMode={settings.theme === 'dark'}
-                  initialViewingWorkoutId={initialWorkoutId}
-                  onClearInitialViewingWorkout={() => setInitialWorkoutId(null)}
-                  onUpdateWeeklyGoalKm={(goalKm) =>
-                    setSettings((s) => ({ ...s, weeklyDistanceGoalKm: goalKm }))
-                  }
-                  onAddWorkout={(workout) => {
-                    setWorkouts((prev) => [workout, ...prev]);
-                    showToast('Catatan olahraga berhasil disimpan.');
-                  }}
-                  onDeleteWorkout={(id) => {
-                    const removed = workouts.find((w) => w.id === id);
-                    setWorkouts((prev) => prev.filter((w) => w.id !== id));
-                    if (removed) {
-                      showToast('Catatan olahraga dihapus.', () => {
-                        setWorkouts((prev) =>
-                          prev.some((w) => w.id === removed.id) ? prev : [removed, ...prev]
-                        );
-                      });
-                    } else {
-                      showToast('Catatan olahraga dihapus.');
-                    }
-                  }}
-                  onScheduleWorkout={(evt) => {
-                    setSchedule((prev) => [...prev, evt]);
-                    showToast('Jadwal olahraga berikutnya ditambahkan ke tab Jadwal.');
-                  }}
-                  onSaveWorkoutToNote={handleSaveWorkoutToNote}
-                  onToast={showToast}
-                />
-              )}
+                )}
+              </Suspense>
             </motion.div>
           </AnimatePresence>
         </main>
@@ -1161,7 +1142,7 @@ export default function App() {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
             const showLiveDot =
-              (item.id === 'fokus' && pomRunning) ||
+              (item.id === 'fokus' && pomodoro.isRunning) ||
               (item.id === 'olahraga' && workoutTracker.isTracking);
             const showPendingDot = item.id === 'tugas' && todayStats.pendingTasks > 0 && !isActive;
             return (
@@ -1203,151 +1184,84 @@ export default function App() {
       </nav>
 
       {/* Mobile Quick-Create Bottom Sheet */}
-      {mobileCreateOpen && (
-        <div
-          className="lg:hidden fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Buat cepat"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setMobileCreateOpen(false);
-          }}
-        >
-          <div className="w-full rounded-t-3xl bg-[#FAF8F4] dark:bg-[#1B221F] border-t border-[#2A261F]/10 dark:border-white/10 shadow-2xl px-5 pt-3 pb-6 pb-safe space-y-3">
-            <div className="w-10 h-1.5 bg-[#D4CEC2] dark:bg-[#3A453F] rounded-full mx-auto" />
-            <div className="flex items-center justify-between pt-1">
-              <h2 className="text-base font-semibold font-display text-[#232824] dark:text-[#ECEFE9]">
-                Buat Cepat
-              </h2>
-              <button
-                type="button"
-                onClick={() => setMobileCreateOpen(false)}
-                className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-[#666E67] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-                aria-label="Tutup menu buat cepat"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileCreateOpen(false);
-                  handleCreateNote();
-                }}
-                className="min-h-[54px] rounded-2xl bg-white dark:bg-[#141816] border border-[#2A261F]/8 dark:border-white/8 px-3.5 flex items-center gap-2.5 text-sm font-medium text-[#232824] dark:text-[#ECEFE9] cursor-pointer"
-              >
-                <BookOpen className="w-4 h-4 text-[#356857] dark:text-[#88CBB1] shrink-0" />
-                <span>Catatan Baru</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileCreateOpen(false);
-                  setVoiceModalOpen(true);
-                }}
-                className="min-h-[54px] rounded-2xl bg-white dark:bg-[#141816] border border-[#2A261F]/8 dark:border-white/8 px-3.5 flex items-center gap-2.5 text-sm font-medium text-[#232824] dark:text-[#ECEFE9] cursor-pointer"
-              >
-                <Mic className="w-4 h-4 text-[#356857] dark:text-[#88CBB1] shrink-0" />
-                <span>Dikte Suara</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileCreateOpen(false);
-                  setScanModalOpen(true);
-                }}
-                className="min-h-[54px] rounded-2xl bg-white dark:bg-[#141816] border border-[#2A261F]/8 dark:border-white/8 px-3.5 flex items-center gap-2.5 text-sm font-medium text-[#232824] dark:text-[#ECEFE9] cursor-pointer"
-              >
-                <Camera className="w-4 h-4 text-[#356857] dark:text-[#88CBB1] shrink-0" />
-                <span>Scan Foto</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileCreateOpen(false);
-                  setActiveTab('tugas');
-                }}
-                className="min-h-[54px] rounded-2xl bg-white dark:bg-[#141816] border border-[#2A261F]/8 dark:border-white/8 px-3.5 flex items-center gap-2.5 text-sm font-medium text-[#232824] dark:text-[#ECEFE9] cursor-pointer"
-              >
-                <CheckSquare className="w-4 h-4 text-[#356857] dark:text-[#88CBB1] shrink-0" />
-                <span>Kelola Tugas</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileCreateOpen(false);
-                  setActiveTab('jadwal');
-                }}
-                className="col-span-2 min-h-[48px] rounded-2xl bg-[#F1EDE4] dark:bg-[#252D28] px-3.5 flex items-center justify-center gap-2 text-sm font-medium text-[#232824] dark:text-[#ECEFE9] cursor-pointer"
-              >
-                <Calendar className="w-4 h-4 text-[#356857] dark:text-[#88CBB1] shrink-0" />
-                <span>Buka Jadwal & Agenda</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modals */}
-      <VoiceCaptureModal
-        open={voiceModalOpen}
-        hasActiveNote={Boolean(selectedNoteId && notes.some((n) => n.id === selectedNoteId))}
-        onClose={() => setVoiceModalOpen(false)}
-        onInsertText={handleInsertVoiceText}
-      />
-
-      <PhotoScanModal
-        open={scanModalOpen}
-        hasActiveNote={Boolean(selectedNoteId && notes.some((n) => n.id === selectedNoteId))}
-        onClose={() => setScanModalOpen(false)}
-        onSaveScannedNote={handleSaveScannedNote}
-      />
-
-      <SettingsModal
-        open={settingsOpen}
-        settings={settings}
-        dataSummary={{
-          notes: notes.length,
-          tasks: tasks.length,
-          schedule: schedule.length,
-          sessions: sessions.length,
-          workouts: workouts.length,
-        }}
-        onClose={() => setSettingsOpen(false)}
-        onUpdateSettings={setSettings}
-        onExportBackup={handleExportBackup}
-        onImportBackup={handleImportBackup}
-        onToast={showToast}
-      />
-
-      <QuickSearchModal
-        open={quickSearchOpen}
-        notes={notes}
-        tasks={tasks}
-        schedule={schedule}
-        workouts={workouts}
-        onClose={() => setQuickSearchOpen(false)}
-        onSelectNote={(noteId) => {
-          setSelectedNoteId(noteId);
-          setActiveTab('catatan');
-        }}
-        onSelectTask={(taskId) => {
-          setHighlightedTaskId(taskId);
-          setActiveTab('tugas');
-        }}
-        onSelectScheduleDate={(dateISO) => {
-          setInitialScheduleDate(dateISO);
-          setActiveTab('jadwal');
-        }}
-        onSelectWorkout={(workoutId) => {
-          setInitialWorkoutId(workoutId);
-          setActiveTab('olahraga');
-        }}
-        onQuickCreateNote={() => handleCreateNote()}
+      <MobileQuickCreateSheet
+        open={mobileCreateOpen}
+        onClose={() => setMobileCreateOpen(false)}
+        onCreateNote={() => handleCreateNote()}
         onOpenVoice={() => setVoiceModalOpen(true)}
         onOpenScan={() => setScanModalOpen(true)}
+        onSwitchTab={setActiveTab}
       />
+
+      {/* Lazy-Loaded Modals */}
+      <Suspense fallback={null}>
+        {voiceModalOpen && (
+          <VoiceCaptureModal
+            open={voiceModalOpen}
+            hasActiveNote={Boolean(selectedNoteId && notes.some((n) => n.id === selectedNoteId))}
+            onClose={() => setVoiceModalOpen(false)}
+            onInsertText={handleInsertVoiceText}
+          />
+        )}
+
+        {scanModalOpen && (
+          <PhotoScanModal
+            open={scanModalOpen}
+            hasActiveNote={Boolean(selectedNoteId && notes.some((n) => n.id === selectedNoteId))}
+            onClose={() => setScanModalOpen(false)}
+            onSaveScannedNote={handleSaveScannedNote}
+          />
+        )}
+
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            settings={settings}
+            dataSummary={{
+              notes: notes.length,
+              tasks: tasks.length,
+              schedule: schedule.length,
+              sessions: sessions.length,
+              workouts: workouts.length,
+            }}
+            onClose={() => setSettingsOpen(false)}
+            onUpdateSettings={setSettings}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
+            onToast={showToast}
+          />
+        )}
+
+        {quickSearchOpen && (
+          <QuickSearchModal
+            open={quickSearchOpen}
+            notes={notes}
+            tasks={tasks}
+            schedule={schedule}
+            workouts={workouts}
+            onClose={() => setQuickSearchOpen(false)}
+            onSelectNote={(noteId) => {
+              setSelectedNoteId(noteId);
+              setActiveTab('catatan');
+            }}
+            onSelectTask={(taskId) => {
+              setHighlightedTaskId(taskId);
+              setActiveTab('tugas');
+            }}
+            onSelectScheduleDate={(dateISO) => {
+              setInitialScheduleDate(dateISO);
+              setActiveTab('jadwal');
+            }}
+            onSelectWorkout={(workoutId) => {
+              setInitialWorkoutId(workoutId);
+              setActiveTab('olahraga');
+            }}
+            onQuickCreateNote={() => handleCreateNote()}
+            onOpenVoice={() => setVoiceModalOpen(true)}
+            onOpenScan={() => setScanModalOpen(true)}
+          />
+        )}
+      </Suspense>
 
       {/* Clean Animated Toast Notification with Optional Undo */}
       <AnimatePresence>
